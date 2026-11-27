@@ -800,6 +800,59 @@ class TestV100Pipeline(CustomTestCase):
         self.assertEqual(recv_proxy(lambda *a: "proxy_wire_recv", sched1), "proxy_wire_recv")
         self.assertIn("proxy_fb", wire_calls)
 
+    def test_pp2_shm_hooks_work_with_frozen_slotted_request_receiver(self):
+        """SchedulerRequestReceiver is frozen+slotted; initialize_local_output must not setattr it."""
+        import importlib
+        from dataclasses import dataclass
+        from unittest.mock import patch
+
+        from sglang_v100_plus.pipeline import _RECEIVER_SHM
+
+        @dataclass(kw_only=True, slots=True, frozen=True)
+        class FrozenReceiver:
+            tag: str = "r"
+
+        class FakeShm:
+            tp_recv_exchange = None
+
+            def recv_req_flag(self):
+                return 0
+
+        receiver = FrozenReceiver()
+        fake_shm = FakeShm()
+        sched = SimpleNamespace(
+            spec_algorithm=SpeculativeAlgorithm.DFLY,
+            request_receiver=receiver,
+        )
+        with (
+            get_context().override_server_args(
+                model_path="dummy",
+                pp_size=2,
+                pp_async_batch_depth=0,
+                disable_overlap_schedule=True,
+                max_running_requests=1,
+                speculative_algorithm="DFLY",
+            ),
+            patch("sglang_v100_plus.pp_shm.maybe_create_pp2_shm", return_value=fake_shm),
+        ):
+            initialize_local_output(lambda s: None, sched)
+            self.assertIs(sched._v100_pp_shm, fake_shm)
+            with get_parallel().override(pp_rank=1, attn_tp_rank=0, attn_cp_rank=0):
+                self.assertEqual(pull_raw_reqs(lambda _: ["wire"], receiver), [])
+            _RECEIVER_SHM.pop(id(receiver), None)
+
+        # Ensure every PP2 hook target path resolves to an actual method.
+        for target in (
+            "sglang.srt.managers.scheduler_components.request_receiver.SchedulerRequestReceiver._pull_raw_reqs",
+            "sglang.srt.managers.scheduler_components.request_receiver.SchedulerRequestReceiver._broadcast_reqs_across_ranks",
+            "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_send_reqs_to_next_stage",
+            "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_send_proxy_to_next_stage",
+            "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_recv_proxy_tensors",
+        ):
+            mod_name, cls_name, meth_name = target.rsplit(".", 2)
+            mod = importlib.import_module(mod_name)
+            self.assertTrue(hasattr(getattr(mod, cls_name), meth_name), target)
+
 
 if __name__ == "__main__":
     unittest.main()

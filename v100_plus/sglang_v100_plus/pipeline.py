@@ -13,6 +13,18 @@ class _TensorRef:
     index: int
 
 
+# SchedulerRequestReceiver uses slots=True, frozen=True; keep its PP2 SHM
+# transport side-table keyed by receiver id rather than mutating the instance.
+_RECEIVER_SHM: dict[int, object] = {}
+
+
+def _get_receiver_shm(receiver):
+    shm = _RECEIVER_SHM.get(id(receiver))
+    if shm is not None:
+        return shm
+    return getattr(receiver, "_v100_pp_shm", None)
+
+
 def _map_tensors(value, visit):
     """Keep Python container structure while replacing tensor leaves."""
     import torch
@@ -67,7 +79,10 @@ def initialize_local_output(original, scheduler):
     scheduler._v100_pp_shm = shm
     receiver = getattr(scheduler, "request_receiver", None)
     if receiver is not None:
-        receiver._v100_pp_shm = shm
+        if shm is None:
+            _RECEIVER_SHM.pop(id(receiver), None)
+        else:
+            _RECEIVER_SHM[id(receiver)] = shm
 
 
 def send_output(
@@ -191,7 +206,7 @@ def send_reqs(original, scheduler, recv_reqs):
 
 
 def pull_raw_reqs(original, receiver):
-    shm = getattr(receiver, "_v100_pp_shm", None)
+    shm = _get_receiver_shm(receiver)
     if shm is not None:
         from sglang.srt.runtime_context import get_parallel
 
@@ -207,7 +222,7 @@ def pull_raw_reqs(original, receiver):
 
 
 def broadcast_reqs(original, receiver, recv_reqs, local_reqs=None):
-    shm = getattr(receiver, "_v100_pp_shm", None)
+    shm = _get_receiver_shm(receiver)
     if shm is not None and shm.tp_recv_exchange is not None:
         from sglang.srt.managers.scheduler_components.request_receiver import (
             _broadcast_via_exchange,

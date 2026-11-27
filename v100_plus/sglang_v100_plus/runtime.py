@@ -251,12 +251,12 @@ def install():
             HookType.AROUND,
         ),
         (
-            "sglang.srt.managers.scheduler_components.request_receiver.RequestReceiver._pull_raw_reqs",
+            "sglang.srt.managers.scheduler_components.request_receiver.SchedulerRequestReceiver._pull_raw_reqs",
             pull_raw_reqs,
             HookType.AROUND,
         ),
         (
-            "sglang.srt.managers.scheduler_components.request_receiver.RequestReceiver._broadcast_reqs_across_ranks",
+            "sglang.srt.managers.scheduler_components.request_receiver.SchedulerRequestReceiver._broadcast_reqs_across_ranks",
             broadcast_reqs,
             HookType.AROUND,
         ),
