@@ -72,7 +72,12 @@ class _NoopP2PWork:
         self.tensor = None
 
 
-_SHM_SENT_WORK = [_NoopP2PWork()]
+_NOOP_P2P_WORK = _NoopP2PWork()
+
+
+def make_shm_sent_work() -> List[_NoopP2PWork]:
+    # _pp_commit_comm_work calls work.clear() in place, so return a fresh list.
+    return [_NOOP_P2P_WORK]
 
 
 def _wait_tag(table, index: int, expected_tag: int, timeout_s: float, label: str) -> int:

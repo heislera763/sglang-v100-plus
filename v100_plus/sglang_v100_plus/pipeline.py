@@ -153,10 +153,10 @@ def send_output_dict(
         shm = getattr(scheduler, "_v100_pp_shm", None)
         if shm is not None and scheduler.spec_algorithm.is_dfly():
             if shm.can_fast_send_dfly_output(tensor_dict):
-                from .pp_shm import _SHM_SENT_WORK
+                from .pp_shm import make_shm_sent_work
 
                 shm.send_dfly_output_fast(tensor_dict, ready_event)
-                return _SHM_SENT_WORK
+                return make_shm_sent_work()
             shm.send_dfly_output_fallback()
         # Only the last stage samples/accepts; stage zero needs the tree and
         # commit metadata, not its full-vocabulary proposal probabilities.

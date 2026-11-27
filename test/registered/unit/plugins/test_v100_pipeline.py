@@ -771,10 +771,14 @@ class TestV100Pipeline(CustomTestCase):
                 self.assertEqual(pull_raw_reqs(lambda *a: ["wire"], recv1), ["wire"])
             self.assertEqual(wire_calls, [("req", ["new"])])
 
-        # Output fast path vs logprob fallback
+        # Output fast path vs logprob fallback; work.clear() must not empty future sends.
         fast_td = {"next_token_ids": torch.tensor([1, 2])}
         work = send_output_dict(lambda *a, **k: wire_calls.append("out"), sched1, fast_td, msg_type="output")
         self.assertTrue(work)
+        work.clear()
+        self.assertEqual(receive_output(lambda _: ({}, None), sched0), ({"fast": [1, 2]}, None))
+        work2 = send_output_dict(lambda *a, **k: wire_calls.append("out"), sched1, fast_td, msg_type="output")
+        self.assertTrue(work2)
         self.assertEqual(receive_output(lambda _: ({}, None), sched0), ({"fast": [1, 2]}, None))
         fb_td = {"next_token_ids": torch.tensor([3]), "logprobs": torch.tensor([-0.5])}
         send_output_dict(lambda *a, **k: wire_calls.append("out_fb") or [object()], sched1, fb_td, msg_type="output")
