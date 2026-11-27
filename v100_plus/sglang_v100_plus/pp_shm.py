@@ -160,6 +160,14 @@ class PP2ShmTransport:
 
         self.table = (ctypes.c_int64 * _TOTAL_WORDS).from_buffer(self.shm.buf)
         dist.barrier(group=world_cpu_group)
+        # All peers have mapped the segment; unlink immediately so SIGKILL cannot leak /dev/shm.
+        self._unlinked = False
+        if self._creator:
+            try:
+                self.shm.unlink()
+                self._unlinked = True
+            except FileNotFoundError:
+                self._unlinked = True
 
         # Intra-stage TP SHM exchange for recv_requests (same-node TP > 1).
         self.tp_recv_exchange = (
@@ -210,8 +218,9 @@ class PP2ShmTransport:
             pass
         try:
             self.shm.close()
-            if self._creator:
+            if self._creator and not self._unlinked:
                 self.shm.unlink()
+                self._unlinked = True
         except Exception:
             pass
 
