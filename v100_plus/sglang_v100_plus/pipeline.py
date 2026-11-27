@@ -47,7 +47,7 @@ def initialize_local_output(original, scheduler):
         and spec.speculative_num_steps in (1, 2, 3)
         and spec.speculative_num_draft_tokens == spec.speculative_num_steps + 1
         and spec.speculative_use_rejection_sampling
-    )
+    ) or spec.speculative_algorithm == "DFLY"
     # Only the final PP stage owns sampling and exact proposal q. Its output
     # FIFO/event contract is independent of TP width and weight packing.
     enabled = (

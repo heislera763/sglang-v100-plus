@@ -339,6 +339,67 @@ class TestV100Pipeline(CustomTestCase):
                 initialize_local_output(lambda _: None, other)
                 self.assertIsNone(other._v100_pp_local_outputs)
 
+    def test_dfly_retains_local_outputs_and_packs_single_payload(self):
+        """PP2 DFLY retains tail outputs locally and sends one packed payload to stage 0."""
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+        settings = dict(
+            model_path="dummy",
+            quantization="fp8",
+            tp_size=4,
+            ep_size=2,
+            pp_size=2,
+            max_running_requests=1,
+            disable_overlap_schedule=True,
+            speculative_algorithm="DFLY",
+            speculative_num_draft_tokens=7,
+        )
+        owner = self.owner(spec=SpeculativeAlgorithm.DFLY)
+        with get_context().override_server_args(**settings):
+            initialize_local_output(lambda _: None, owner)
+        self.assertIsNotNone(owner._v100_pp_local_outputs)
+        event = object()
+        tensors = {
+            "next_token_ids": torch.tensor([17, 19, 23, -1, -1, -1, -1]),
+            "spec_accept_lens": torch.tensor([3], dtype=torch.int32),
+            "spec_new_seq_lens": torch.tensor([8195], dtype=torch.int64),
+            "spec_bonus_tokens": torch.tensor([23], dtype=torch.int64),
+        }
+        proxy = PPProxyTensors(tensors)
+        pending = deque([(event, proxy)])
+        sent = []
+
+        def wire(_, payload, **kwargs):
+            sent.append(payload)
+            return [object()]
+
+        owner._pp_send_dict_to_next_stage = partial(send_output_dict, wire, owner)
+
+        def original(_, mb, batches, queue, previous):
+            forward_event, value = queue.popleft()
+            return owner._pp_send_dict_to_next_stage(
+                value.tensors, msg_type="output", ready_event=forward_event
+            )
+
+        send_output(original, owner, 0, [True], pending, None)
+        local, ready = receive_output(None, owner)
+        self.assertIs(local, tensors)
+        self.assertIs(ready, event)
+        self.assertIn("__v100_pp_output_payload__", sent[0])
+        decoded = unpack_output(sent[0])
+        self.assertEqual(set(decoded), set(tensors))
+        for key, expected in tensors.items():
+            self.assertTrue(torch.equal(decoded[key], expected))
+
+        for changes in ({"pp_size": 3}, {"max_running_requests": 2}):
+            with (
+                self.subTest(changes=changes),
+                get_context().override_server_args(**(settings | changes)),
+            ):
+                other = self.owner(spec=SpeculativeAlgorithm.DFLY)
+                initialize_local_output(lambda _: None, other)
+                self.assertIsNone(other._v100_pp_local_outputs)
+
     def test_result_fifo_preserves_all_fields_and_original_events(self):
         """Removing the echo must not shift one result into the next token turn."""
         owner = self.owner()

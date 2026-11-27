@@ -74,7 +74,7 @@
     "python/sglang/srt/layers/quantization/mxfp4_marlin_moe.py": "Route MXFP4 SiTU weights to the SM70 Marlin layout.",
     "python/sglang/srt/managers/schedule_batch.py": "Permit a backend to coarsen prefill checkpoint placement while preserving default grid validation and tracking logic; SM70 aligns FP16 reuse with prefill persistence boundaries.",
     "python/sglang/srt/managers/scheduler.py": "Validate requests for both DFlash and integrated DFly verification.",
-    "python/sglang/srt/managers/scheduler_pp_mixin.py": "Relay exact draft probabilities into sampled PP verification; cold rows fall back to target sampling.",
+    "python/sglang/srt/managers/scheduler_pp_mixin.py": "Relay exact draft probabilities into sampled PP verification; skip redundant PP2 output all-gather when local output retention is active and coalesce verified metadata D2H copies.",
     "python/sglang/srt/managers/utils.py": "Carry proposal probabilities with the next PP verification tree.",
     "python/sglang/srt/mem_cache/ernie55_memory_pool.py": "Allocate and account for FP16 window, compressed and MLA KV.",
     "python/sglang/srt/mem_cache/kv_cache_configurator.py": "Select the FP16 window pool for the ERNIE DSpark worker and enforce explicit single-session KV reservations on SM70.",

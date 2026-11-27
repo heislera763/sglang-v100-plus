@@ -1062,7 +1062,10 @@ class SchedulerPPMixin:
                     # The forward direction stays sharded for proxy messages.
                     all_gather_group=(
                         None
-                        if _is_npu
+                        if (
+                            _is_npu
+                            or getattr(self, "_v100_pp_local_outputs", None) is not None
+                        )
                         and get_parallel().pp_size == 2
                         and self.pp_group.is_last_rank
                         and msg_type == "output"
@@ -1140,7 +1143,10 @@ class SchedulerPPMixin:
             expected_kind="output",
             all_gather_group=(
                 None
-                if _is_npu
+                if (
+                    _is_npu
+                    or getattr(self, "_v100_pp_local_outputs", None) is not None
+                )
                 and get_parallel().pp_size == 2
                 and self.pp_group.is_first_rank
                 else self.attn_tp_group
@@ -1247,9 +1253,39 @@ class SchedulerPPMixin:
                 mb_metadata.verify_out_cache_loc,
                 pp_outputs,
             )
+            next_token_ids_gpu = pp_outputs["next_token_ids"]
+            accept_lens_gpu = pp_outputs["spec_accept_lens"]
+            next_token_ids_cpu = None
+            accept_lens_cpu = None
             if live_rids == fwd_rids:
                 batch.seq_lens = new_seq_lens
-                if batch.seq_lens_cpu is not None:
+                if (
+                    batch.seq_lens_cpu is not None
+                    and new_seq_lens.is_cuda
+                    and next_token_ids_gpu.is_cuda
+                    and accept_lens_gpu.is_cuda
+                    and new_seq_lens.ndim == 1
+                    and next_token_ids_gpu.ndim == 1
+                    and accept_lens_gpu.ndim == 1
+                ):
+                    n_seq = new_seq_lens.numel()
+                    n_tok = next_token_ids_gpu.numel()
+                    host_cat = torch.cat(
+                        (
+                            new_seq_lens.to(torch.int64),
+                            next_token_ids_gpu.to(torch.int64),
+                            accept_lens_gpu.to(torch.int64),
+                        )
+                    ).cpu()
+                    batch.seq_lens_cpu = host_cat[:n_seq].to(new_seq_lens.dtype)
+                    batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                    next_token_ids_cpu = host_cat[n_seq : n_seq + n_tok].to(
+                        next_token_ids_gpu.dtype
+                    )
+                    accept_lens_cpu = host_cat[n_seq + n_tok :].to(
+                        accept_lens_gpu.dtype
+                    )
+                elif batch.seq_lens_cpu is not None:
                     batch.seq_lens_cpu = new_seq_lens.to("cpu")
                     batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
             else:
@@ -1284,15 +1320,23 @@ class SchedulerPPMixin:
                     if hasher is not None:
                         hasher.commit_verify(
                             fwd_batch.req_pool_indices,
-                            pp_outputs["spec_accept_lens"].long() - 1,
+                            accept_lens_gpu.long() - 1,
                         )
             else:
                 self._pp_spec_adopt_relayed_tree(batch, fwd_rids, pp_outputs)
             output_result = GenerationBatchResult(
                 logits_output=logits_output,
                 pp_hidden_states_proxy_tensors=None,
-                next_token_ids=pp_outputs["next_token_ids"].cpu(),
-                accept_lens=pp_outputs["spec_accept_lens"].cpu(),
+                next_token_ids=(
+                    next_token_ids_cpu
+                    if next_token_ids_cpu is not None
+                    else next_token_ids_gpu.cpu()
+                ),
+                accept_lens=(
+                    accept_lens_cpu
+                    if accept_lens_cpu is not None
+                    else accept_lens_gpu.cpu()
+                ),
                 new_seq_lens=new_seq_lens,
                 speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
                 extend_input_len_per_req=extend_input_len_per_req,
