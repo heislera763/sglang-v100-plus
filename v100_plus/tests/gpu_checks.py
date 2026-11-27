@@ -1,10 +1,13 @@
-"""GPU references for the SM70 operators and FP16 MTP recurrence."""
+"""GPU references for the retained SM70 operators and FP16 MTP recurrence."""
 
 import torch
-from sglang_v100_plus.kernels.sm70_fp8_kv import write_fp8_e5m2_cache_sm70
-from sglang_v100_plus.kernels.sm70_nvfp4_moe_decode import sm70_nvfp4_moe_decode
-from sglang_v100_plus.quantization import prepare_nvfp4_moe
+from sglang_v100_plus.quantization import marlin_gemm, prepare_nvfp4_moe
 
+from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+    fused_sigmoid_gating_delta_rule_update as recurrent,
+)
+from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 from sglang.srt.runtime_context import get_context
 
 assert torch.cuda.get_device_capability() == (7, 0)
@@ -14,20 +17,10 @@ device = "cuda"
 get_context().override_server_args(
     model_path="dummy", disable_overlap_schedule=True
 ).install()
-# Integer E5M2 cache conversion must match Torch's software conversion, including
-# ties and negative values. Values stay in finite FP16's ordinary model range.
-x = torch.randn(17, 1, 256, device=device, dtype=torch.float16) * 4
-loc = torch.randperm(64, device=device)[:17].long()
-k = torch.zeros((64, 1, 256), device=device, dtype=torch.uint8)
-v = torch.zeros_like(k)
-assert write_fp8_e5m2_cache_sm70(x, x, k, v, loc)
-expected = x.to(torch.float8_e5m2).view(torch.uint8)
-assert torch.equal(k[loc], expected) and torch.equal(v[loc], expected)
-print("E5M2 paged cache: exact bytes match Torch", flush=True)
 
 # Regression for upstream #41759: int4 padding must not overwrite a view's
 # backing guard words when the output length is not divisible by four.
-import sgl_kernel
+import sgl_kernel  # noqa: F401
 
 for experts, tokens in ((33, 8), (129, 640)):
     ids = torch.randint(experts - 1, (tokens, 8), device=device, dtype=torch.int32)
@@ -47,70 +40,24 @@ for experts, tokens in ((33, 8), (129, 640)):
         assert torch.equal(tail, torch.full_like(tail, ids.numel()))
 print("MoE padding: scalar tails filled, backing guard words unchanged", flush=True)
 
-from sglang_v100_plus.runtime import route_top10
-
-# The native router must preserve sorted ids, tie ordering and renormalization.
-from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
-
+# Native SM70 top-10 softmax router in core moe_fused_gate.
 for dtype in (torch.float16, torch.float32):
     for rows in (1, 2, 4):
         for tied in (False, True):
             scores = torch.randn(rows, 512, device=device, dtype=dtype) * 8
             if tied:
                 scores.zero_()
-            weights, ids = route_top10(
-                moe_fused_gate, scores, None, 10, scoring_func="softmax"
-            )
+            weights, ids = moe_fused_gate(scores, None, 10, scoring_func="softmax")
             expected_ids = scores.float().argsort(dim=-1, descending=True, stable=True)[
                 :, :10
             ]
             expected_weights = scores.float().gather(1, expected_ids).softmax(-1)
             assert torch.equal(ids.long(), expected_ids)
             torch.testing.assert_close(weights, expected_weights, rtol=1e-6, atol=1e-7)
-            mainline_weights, mainline_ids = moe_fused_gate(
-                scores, None, 10, scoring_func="softmax"
-            )
-            assert torch.equal(ids, mainline_ids)
-            torch.testing.assert_close(weights, mainline_weights, rtol=1e-6, atol=1e-7)
-print(
-    "Native top-10 router: ids, ties and weights agree with Torch and mainline",
-    flush=True,
-)
+print("Native top-10 router: ids, ties and weights agree with Torch", flush=True)
 
-
-def original_router(*args, **kwargs):
-    return "fallback"
-
-
-for options in (
-    {"renormalize": False},
-    {"packed_out": torch.empty(1, device=device)},
-    {"routed_scaling_factor": 2.0},
-):
-    from sglang_v100_plus.dispatch import V100FallbackError
-
-    from sglang.srt.environ import envs
-
-    if envs.SGLANG_DEBUG_V100_STRICT_DISPATCH.get():
-        try:
-            route_top10(
-                original_router, scores, None, 10, scoring_func="softmax", **options
-            )
-        except V100FallbackError:
-            pass
-        else:
-            raise AssertionError("Unsupported router options must fail in strict mode")
-    else:
-        assert (
-            route_top10(
-                original_router, scores, None, 10, scoring_func="softmax", **options
-            )
-            == "fallback"
-        )
-
-# Qwen TP4 MoE shape. A synthetic checkpoint and a dequantized Torch reference
-# test packing, the unusual S0E5M3 scale layout, gating, and weighted summation.
-e, h, i = 512, 2560, 160
+# NVFP4 Marlin packing, S0E5M3 scale layout, gating, and weighted summation.
+e, h, i = 16, 256, 128
 
 
 class Layer(torch.nn.Module):
@@ -134,8 +81,6 @@ for prefix, n, kk in [("w13", 2 * i, h), ("w2", h, i)]:
         ("_weight_scale", scales[prefix]),
         ("_weight_scale_2", globals_[prefix]),
     ]:
-        # Loading postprocessing may update an existing Parameter in place.
-        # Keep the checkpoint tensors independent for the reference decoder.
         layer.register_parameter(
             prefix + suffix, torch.nn.Parameter(t.clone(), requires_grad=False)
         )
@@ -155,10 +100,6 @@ def dequant(prefix, expert):
     )
 
 
-from sglang_v100_plus.quantization import marlin_gemm
-
-from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-
 HookRegistry.register(
     "sglang.kernels.ops.moe.moe_wna16_marlin.moe_wna16_marlin_gemm",
     marlin_gemm,
@@ -169,64 +110,34 @@ from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin
 
 for m in (1, 4, 17):
     a = torch.randn(m, h, device=device, dtype=torch.float16) * 0.1
-    ids = torch.arange(10, device=device, dtype=torch.int32).repeat(m, 1)
-    weights = torch.full((m, 10), 0.1, device=device, dtype=torch.float32)
-    if m <= 4:
-        actual = sm70_nvfp4_moe_decode(
-            a,
-            layer.w13_weight,
-            layer.w2_weight,
-            layer.w13_weight_scale,
-            layer.w2_weight_scale,
-            layer.w13_weight_scale_2,
-            layer.w2_weight_scale_2,
-            ids.flatten(),
-            weights.flatten(),
-        )
-    else:
-        actual = fused_marlin_moe(
-            a,
-            layer.w13_weight,
-            layer.w2_weight,
-            layer.w13_weight_scale,
-            layer.w2_weight_scale,
-            torch.zeros(m, e, device=device),
-            weights,
-            ids,
-            global_num_experts=e,
-            w1_global_scale=layer.w13_weight_scale_2,
-            w2_global_scale=layer.w2_weight_scale_2,
-            workspace=layer.workspace,
-            num_bits=4,
-        )
+    ids = torch.arange(4, device=device, dtype=torch.int32).repeat(m, 1)
+    weights = torch.full((m, 4), 0.25, device=device, dtype=torch.float32)
+    actual = fused_marlin_moe(
+        a,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale,
+        layer.w2_weight_scale,
+        torch.zeros(m, e, device=device),
+        weights,
+        ids,
+        global_num_experts=e,
+        w1_global_scale=layer.w13_weight_scale_2,
+        w2_global_scale=layer.w2_weight_scale_2,
+        workspace=layer.workspace,
+        num_bits=4,
+    )
     ref = torch.zeros_like(actual, dtype=torch.float32)
-    for expert in range(10):
+    for expert in range(4):
         first = (a.float() @ dequant("w13", expert).T).half().float()
         activated = (
             (torch.nn.functional.silu(first[:, :i]) * first[:, i:]).half().float()
         )
-        ref += (activated @ dequant("w2", expert).T) * 0.1
+        ref += (activated @ dequant("w2", expert).T) * 0.25
     torch.testing.assert_close(actual.float(), ref, rtol=0.03, atol=0.001)
-    print(
-        f"NVFP4 MoE {'decode' if m <= 4 else 'prefill'} M={m}: dequantized reference agrees",
-        flush=True,
-    )
+    print(f"NVFP4 Marlin MoE M={m}: dequantized reference agrees", flush=True)
 
-from sglang_v100_plus.kernels.attention import (
-    get_dense_prefix_d256_kernel,
-)
-from sglang_v100_plus.runtime import round_verify_state
-
-from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
-    fused_sigmoid_gating_delta_rule_update as recurrent,
-)
-
-HookRegistry.register(
-    "sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent.fused_sigmoid_gating_delta_rule_update_kernel.run",
-    round_verify_state,
-    HookType.AROUND,
-)
-HookRegistry.apply_hooks()
+from sglang_v100_plus.kernels.attention import get_dense_prefix_d256_kernel
 
 torch.manual_seed(51)
 q = torch.randn(64, 6, 256, device="cuda", dtype=torch.float16) * 0.1
@@ -246,10 +157,10 @@ expected = (
 torch.testing.assert_close(actual, expected, rtol=0.005, atol=0.002)
 print("D256 causal dense attention: SDPA reference agrees", flush=True)
 
-# Current mainline uses compressed page 16; retain the fork's page 4 too.
-# Random physical page order catches addressing errors hidden by identity maps.
 from sglang_v100_plus.kernels.qsa_cuda import (
+    sm70_cuda_qsa_decode,
     sm70_cuda_qsa_indexer_decode,
+    sm70_cuda_qsa_prefill,
 )
 
 for page in (4, 16):
@@ -271,17 +182,8 @@ for page in (4, 16):
         flush=True,
     )
 
-from sglang_v100_plus.kernels.qsa_cuda import (
-    sm70_cuda_qsa_decode,
-    sm70_cuda_qsa_prefill,
-)
-
-# Sparse attention must respect selected logical rows, causal masks and physical
-# addressing. Use a permuted cache and padded selections, not contiguous pages.
 keys = torch.randn(129, 1, 256, device="cuda", dtype=torch.float16) * 0.1
 values = torch.randn_like(keys)
-keys = keys.to(torch.float8_e5m2)
-values = values.to(torch.float8_e5m2)
 req_table = torch.randperm(128, device="cuda").add(1).reshape(1, 128).int()
 
 
@@ -327,8 +229,9 @@ for mode, rows in [("prefill", 11), ("decode", 4)]:
         )
     expected = selected_reference(queries, selections, lengths)
     torch.testing.assert_close(actual, expected, rtol=0.005, atol=0.002)
-    print(f"QSA sparse {mode}: selected-row reference agrees", flush=True)
+    print(f"QSA sparse FP16 {mode}: selected-row reference agrees", flush=True)
 
+# Native SM70 FP16 per-step state rounding inside fused_sigmoid_gating_delta_rule_update.
 q = torch.randn(1, 4, 4, 128, device="cuda", dtype=torch.float16)
 k = torch.randn_like(q)
 v = torch.randn(1, 4, 12, 128, device="cuda", dtype=torch.float16)
@@ -378,9 +281,6 @@ for t in range(4):
 torch.testing.assert_close(actual, torch.cat(outputs, dim=1), rtol=0.001, atol=0.0001)
 print("Four-step FP16 MTP recurrence: sequential decode agrees", flush=True)
 
-# Independent sequential FP32 reference for the retained chunked GDN algorithm.
-# Non-aligned sequence boundaries, nonzero indexed state and checkpoint content
-# exercise correctness beyond producing plausible model text.
 from sglang_v100_plus.kernels.gdn import TileLangGDNKernel
 
 n, heads, value_heads, dim = 128, 4, 12, 128

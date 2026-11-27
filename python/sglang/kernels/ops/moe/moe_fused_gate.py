@@ -44,6 +44,35 @@ def _volta_sigmoid_topk(scores, bias, weights, ids, scale, APPLY_SCALE: tl.const
 
 
 @triton.jit
+def _volta_softmax_topk10(scores, weights, ids, scale, APPLY_SCALE: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, 512)
+    vals = tl.load(scores + row * 512 + col).to(tl.float32)
+    has_nan = tl.sum((vals != vals).to(tl.int32), 0) > 0
+    ranked = tl.where(vals == vals, vals, -1e30)
+    # Sort descending floating-point values, choosing the lower expert ID for ties.
+    bits = tl.where(ranked == 0.0, 0, ranked.to(tl.uint32, bitcast=True))
+    sign_mask = tl.where((bits >> 31) != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
+    order = bits ^ sign_mask
+    keys = (order.to(tl.uint64) << 32) | (511 - col).to(tl.uint64)
+    winners = tl.topk(keys, 16)
+    k_idx = tl.arange(0, 16)
+    mask = k_idx < 10
+    expert = 511 - (winners & 0xFFFFFFFF).to(tl.int32)
+    selected = tl.gather(vals, expert, 0)
+    row_max = tl.max(tl.where(mask, selected, -float("inf")), 0)
+    probs = tl.where(mask, tl.exp(selected - row_max), 0.0)
+    total = tl.sum(probs, 0)
+    probs = probs / tl.where(total > 0.0, total, 1.0)
+    if APPLY_SCALE:
+        probs *= scale
+    probs = tl.where(has_nan, float("nan"), probs)
+    dst = row * 10 + k_idx
+    tl.store(weights + dst, probs, mask=mask)
+    tl.store(ids + dst, expert, mask=mask)
+
+
+@triton.jit
 def _router_triton_kernel(
     scores_ptr,  # [M, N] raw logits, fp32/fp16/bf16 (upcast to fp32 on load)
     bias_ptr,  # [N]    fp32/fp16/bf16 (upcast to fp32 on load)
@@ -436,6 +465,31 @@ def moe_fused_gate(
     weights = torch.empty((M, K), dtype=torch.float32, device=scores.device)
     indices = torch.empty((M, K), dtype=torch.int32, device=scores.device)
     if M == 0:
+        return weights, indices
+
+    if (
+        cuda is not None
+        and cuda.is_sm(7, 0)
+        and (N, K, K_routed, num_expert_group) == (512, 10, 10, 1)
+        and scores.dtype in (torch.float16, torch.float32)
+        and scores.is_contiguous()
+        and scoring_func == "softmax"
+        and moe_softcapping == 0.0
+        and renormalize
+        and renormalize_epsilon == 0.0
+        and bias is None
+        and input_ids is None
+        and num_token_non_padded is None
+        and packed_out is None
+    ):
+        _volta_softmax_topk10[(M,)](
+            scores,
+            weights,
+            indices,
+            float(routed_scaling_factor),
+            APPLY_SCALE=bool(apply_routed_scaling_factor_on_output),
+            num_warps=4,
+        )
         return weights, indices
 
     if (

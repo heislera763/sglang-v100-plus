@@ -128,6 +128,8 @@ class TestSingleSessionReservation(CustomTestCase):
                             token_capacity=capacity,
                             sliding_window_size=None,
                             chunk_size=chunk_size,
+                            prefill_retire_lag=0,
+                            eviction_interval=0,
                         ),
                         expected,
                     )
@@ -151,11 +153,13 @@ class TestSingleSessionReservation(CustomTestCase):
                     world_group=SimpleNamespace(cpu_group=object())
                 ),
                 patch("torch.distributed.all_reduce", remote_stage_minimum),
+                patch(
+                    "sglang.srt.mem_cache.kv_cache_configurator.get_device_sm",
+                    return_value=70,
+                ),
                 self.assertRaisesRegex(RuntimeError, "requires 12288.*only 8192"),
             ):
-                cuda_memory.require_single_session_capacity(
-                    KVCacheConfigurator._apply_token_constraints, None, 65536
-                )
+                KVCacheConfigurator._apply_token_constraints(None, 65536)
 
     def test_page_rounding_cannot_hide_a_shortfall(self):
         with (
@@ -167,11 +171,13 @@ class TestSingleSessionReservation(CustomTestCase):
                 page_size=64,
                 pp_size=1,
             ),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator.get_device_sm",
+                return_value=70,
+            ),
             self.assertRaisesRegex(RuntimeError, "requires 12289.*only 12288"),
         ):
-            cuda_memory.require_single_session_capacity(
-                KVCacheConfigurator._apply_token_constraints, None, 65536
-            )
+            KVCacheConfigurator._apply_token_constraints(None, 65536)
 
     def test_explicit_cap_and_other_serving_policies(self):
         for requests, cached, requested, budget, expected in (
@@ -190,11 +196,13 @@ class TestSingleSessionReservation(CustomTestCase):
                     page_size=64,
                     pp_size=1,
                 ),
+                patch(
+                    "sglang.srt.mem_cache.kv_cache_configurator.get_device_sm",
+                    return_value=70,
+                ),
             ):
                 self.assertEqual(
-                    cuda_memory.require_single_session_capacity(
-                        KVCacheConfigurator._apply_token_constraints, None, budget
-                    ),
+                    KVCacheConfigurator._apply_token_constraints(None, budget),
                     expected,
                 )
 

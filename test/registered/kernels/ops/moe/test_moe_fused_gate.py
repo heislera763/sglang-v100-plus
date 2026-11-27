@@ -622,5 +622,29 @@ def test_volta_hy4_router_keeps_normalized_weight_bits():
         torch.testing.assert_close(candidate, original, rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
+    reason="Volta packed softmax top-10",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_volta_qwen_top10_router_matches_generic(dtype):
+    rng = torch.Generator(device=DEVICE).manual_seed(531)
+    scores = torch.randn((33, 512), generator=rng, device=DEVICE, dtype=dtype) * 4
+    scores[0].zero_()
+    scores[1, :500] = float("nan")
+    for apply_scale in (False, True):
+        opts = dict(
+            scoring_func="softmax",
+            routed_scaling_factor=2.5,
+            apply_routed_scaling_factor_on_output=apply_scale,
+        )
+        with patch("sglang.kernels.ops.moe.moe_fused_gate.current_arch") as arch:
+            arch.return_value.cuda = None
+            orig_w, orig_i = moe_fused_gate(scores, None, 10, **opts)
+        cand_w, cand_i = moe_fused_gate(scores, None, 10, **opts)
+        torch.testing.assert_close(cand_i, orig_i, rtol=0, atol=0)
+        torch.testing.assert_close(cand_w, orig_w, rtol=1e-5, atol=1e-6, equal_nan=True)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

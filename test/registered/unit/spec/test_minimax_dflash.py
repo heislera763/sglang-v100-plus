@@ -35,9 +35,7 @@ NVFP4 = SimpleNamespace(
 @pytest.fixture(autouse=True)
 def blackwell_static_verify(monkeypatch):
     monkeypatch.setenv("SGLANG_RAGGED_VERIFY_MODE", "static")
-    with override_platform(
-        device_sm=100, is_blackwell=True, is_xpu=False, is_hip=False
-    ):
+    with override_platform(is_blackwell=True, is_xpu=False, is_hip=False):
         yield
 
 
@@ -160,7 +158,7 @@ def test_dflash_hicache_restores_draft_kv_through_a_sidecar():
 
 def test_dflash_requires_blackwell_and_static_verification(monkeypatch):
     with (
-        override_platform(device_sm=90, is_blackwell=False),
+        override_platform(is_blackwell=False),
         pytest.raises(ValueError, match="Blackwell"),
     ):
         _minimax_m3_overrides(_args(), NVFP4)
@@ -224,10 +222,12 @@ def test_dflash_captures_selected_layer_outputs_before_final_norm():
         output, captured = wrapper.model(
             torch.tensor([0]),
             torch.tensor([0]),
-            SimpleNamespace(can_run_tbo=False, aux_hidden_states_buffer=None),
+            SimpleNamespace(can_run_tbo=False),
             input_embeds=torch.zeros(1, 2),
         )
-    torch.testing.assert_close(captured, torch.tensor([[11.0, 11.0, 13.0, 13.0]]))
+    assert len(captured) == 2
+    torch.testing.assert_close(captured[0], torch.full((1, 2), 11.0))
+    torch.testing.assert_close(captured[1], torch.full((1, 2), 13.0))
     torch.testing.assert_close(output, torch.full((1, 2), 113.0))
 
 

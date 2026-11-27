@@ -54,11 +54,6 @@ class SM70MXFP8LinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer):
         prepare_mxfp8_dense(self, layer)
 
-    def _process_mxfp8_linear_weight_scale(self, layer):
-        # MiniMax concatenates QKV/index projections before the loader's final
-        # processing pass. Its fused holder owns both packed weights and scales.
-        prepare_mxfp8_dense(self, layer)
-
     def apply(self, layer, x, bias=None):
         return apply_fp8_dense(None, self, layer, x, bias)
 
@@ -422,7 +417,6 @@ def apply_fp8_moe(original, method, layer, dispatch_output):
             and topk.topk_ids.shape == (hidden.shape[0], 16)
             and layer.w13_weight.shape[1:] == (96, 6144)
             and layer.w2_weight.shape[1:] == (48, 6144)
-            and getattr(layer, "_sm70_lora_a", None) is None
         )
         if shared_buffers or latent_experts:
             from .kernels.sm70_fp8_moe_decode import fp8_moe_decode
@@ -436,7 +430,6 @@ def apply_fp8_moe(original, method, layer, dispatch_output):
                     layer.w2_weight_scale_inv,
                     topk.topk_ids,
                     topk.topk_weights,
-                    down_lora=getattr(layer, "_sm70_lora_down", None),
                     clamp=config.swiglu_limit,
                     routed_scale=(
                         1.0
@@ -461,7 +454,5 @@ def apply_fp8_moe(original, method, layer, dispatch_output):
         # (or -1). Alignment needs only the stored experts, not empty global
         # expert slots on every rank.
         global_num_experts=layer.w13_weight.shape[0] if mapping is not None else -1,
-        down_lora_a=getattr(layer, "_sm70_lora_a", None),
-        down_lora_b=getattr(layer, "_sm70_lora_b", None),
     )
     return method.runner.run(dispatch_output, quant)

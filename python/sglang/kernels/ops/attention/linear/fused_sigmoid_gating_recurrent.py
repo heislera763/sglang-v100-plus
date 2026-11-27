@@ -692,6 +692,26 @@ def fused_sigmoid_gating_delta_rule_update(
     )
     if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
         BV = _select_bv(V, N * HV, v.device)
+    is_sm70 = q.is_cuda and torch.cuda.get_device_capability(q.device) == (7, 0)
+    quantize_state_each_step = (
+        is_sm70
+        and intermediate_states_buffer is not None
+        and intermediate_states_buffer.dtype != torch.float32
+        and retrieve_parent_token is None
+    )
+    if (
+        is_sm70
+        and intermediate_states_buffer is not None
+        and intermediate_states_buffer.dtype == torch.float16
+        and q.dtype == torch.float16
+        and (B, N, H, HV, K, V) == (1, 1, 4, 12, 128, 128)
+        and T in (2, 3, 4)
+        and disable_state_update
+        and not is_kda
+        and retrieve_parent_token is None
+    ):
+        # Preserve the Qwen3.8 TP4 verification tile on Volta.
+        BV = 8
     BK = triton.next_power_of_2(K)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
@@ -810,6 +830,7 @@ def fused_sigmoid_gating_delta_rule_update(
         USE_LOWER_BOUND=lower_bound is not None,
         DISABLE_STATE_UPDATE=disable_state_update,
         CACHE_INTERMEDIATE_STATES=intermediate_states_buffer is not None,
+        QUANTIZE_STATE_EACH_STEP=quantize_state_each_step,
         HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=retrieve_parent_token is not None,
         replayssm_rawv=replayssm_rawv,
         replayssm_rawk=replayssm_rawk,

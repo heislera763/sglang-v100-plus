@@ -1,8 +1,10 @@
-"""MiniMax TP8 sums across two NVLink quads with three PCIe bridges.
+"""Hierarchical TP8 all-reduce across two 4-GPU NVLink2 quads + PCIe bridges.
 
-The first quad sum includes every rank, including a slow PCIe endpoint. Three
-disjoint stripes cross through the fastest endpoints, then a second NVLink sum
-distributes them. Tiny messages keep the existing latency-oriented collective.
+Each quad sums locally over NVLink2, disjoint stripes cross between the two
+quads over the highest-bandwidth PCIe endpoints (4 bridges when all 8 GPUs run
+at full link speed, or fewer if an endpoint is degraded), and a second NVLink2
+sum distributes the completed result. Small messages stay on the global
+communicator for latency.
 """
 
 import logging
@@ -16,32 +18,32 @@ logger = logging.getLogger(__name__)
 
 
 def _slot():
-    return get_buffer("v100_minimax_quad_collectives", dict)
+    return get_buffer("v100_quad_collectives", dict)
 
 
 def bridge_plan(devices):
-    """Validate two complete cliques and choose three fast endpoints per quad."""
+    """Validate two complete NVLink quads and pair their fastest PCIe endpoints."""
     if len(devices) != 8 or len({d["bus"] for d in devices}) != 8:
-        raise ValueError("MiniMax quad collectives require eight distinct GPUs")
+        raise ValueError("V100 quad collectives require eight distinct GPUs")
     ends = []
     for base in (0, 4):
         ranks = list(range(base, base + 4))
         for rank in ranks:
             peers = {devices[r]["bus"] for r in ranks if r != rank}
             if not peers.issubset(devices[rank]["peers"]):
-                raise ValueError(
-                    "MiniMax TP8 ranks must form two complete NVLink quads"
-                )
-        # Higher rank wins ties, preserving deterministic choices on all ranks.
-        fast = sorted(ranks, key=lambda r: (devices[r]["pcie_bw"], r))[-3:]
-        ends.append(sorted(fast))
-    return list(zip(*ends, strict=True))
+                raise ValueError("V100 TP8 ranks must form two complete NVLink quads")
+        max_bw = max(devices[r]["pcie_bw"] for r in ranks)
+        fast = [r for r in ranks if devices[r]["pcie_bw"] == max_bw]
+        ends.append(fast)
+    count = min(len(ends[0]), len(ends[1]))
+    # Keep deterministic rank order when quads have unequal fast counts.
+    return list(zip(ends[0][-count:], ends[1][-count:], strict=True))
 
 
-def stripe_bounds(numel, slot):
-    """Three aligned, non-overlapping stripes; the last owns any remainder."""
-    step = numel // 3 // 16 * 16
-    return slot * step, numel if slot == 2 else (slot + 1) * step
+def stripe_bounds(numel, slot, count=4):
+    """Partition numel into `count` aligned, non-overlapping stripes."""
+    step = numel // count // 16 * 16
+    return slot * step, numel if slot == count - 1 else (slot + 1) * step
 
 
 def _local_topology():
@@ -52,8 +54,8 @@ def _local_topology():
         uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
         handle = nvml.nvmlDeviceGetHandleByUUID(uuid)
 
-        def bus(handle):
-            value = nvml.nvmlDeviceGetPciInfo(handle).busId
+        def bus(h):
+            value = nvml.nvmlDeviceGetPciInfo(h).busId
             return value.decode() if isinstance(value, bytes) else value
 
         peers = set()
@@ -79,10 +81,11 @@ class QuadCollectives:
         )
 
         self.group = group
-        self.native = group.require_pynccl_comm("MiniMax quad transport")
+        self.native = group.require_pynccl_comm("V100 quad transport")
         records = [None] * 8
         dist.all_gather_object(records, _local_topology(), group=group.cpu_group)
         bridges = bridge_plan(records)
+        self.num_bridges = len(bridges)
         ranks = group.ranks
         local = ranks.index(dist.get_rank())
         layouts = [list(range(4)), list(range(4, 8)), *bridges]
@@ -111,7 +114,7 @@ class QuadCollectives:
             self.native.all_gather(gathered, value)
         dist.barrier(group=group.cpu_group)
         if local == 0:
-            logger.info("MiniMax NVLink quads: PCIe bridge TP ranks %s", bridges)
+            logger.info("V100 NVLink quads: PCIe bridge TP ranks %s", bridges)
 
     def all_reduce(self, value):
         # Invocation-owned outputs are essential: callers retain activations and
@@ -122,7 +125,7 @@ class QuadCollectives:
         with self.quad.change_state(enable=True):
             self.quad.outplace_all_reduce(source, partial)
         if self.pair is not None:
-            start, stop = stripe_bounds(source.numel(), self.stripe)
+            start, stop = stripe_bounds(source.numel(), self.stripe, self.num_bridges)
             output[start:stop].copy_(partial[start:stop])
             with self.pair.change_state(enable=True):
                 self.pair.all_reduce(output[start:stop])
@@ -133,12 +136,7 @@ class QuadCollectives:
 
 def initialize(runner):
     parallel = get_parallel()
-    if (
-        parallel.tp_size != 8
-        or parallel.pp_size != 1
-        or parallel.moe_ep_size != 1
-        or runner.is_draft_worker
-    ):
+    if parallel.tp_size != 8 or parallel.pp_size != 1 or runner.is_draft_worker:
         return
     state = _slot()
     if not state:

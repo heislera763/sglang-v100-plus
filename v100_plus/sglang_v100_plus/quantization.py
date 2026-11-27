@@ -176,51 +176,6 @@ def prepare_mxfp4_situ_moe(layer):
         setattr(layer, weight_name + "_scale", getattr(layer, source))
 
 
-def pad_nvfp4_expert_width(layer):
-    """Preserve both gated halves when an 80-wide shard needs a 64-column tile."""
-    from sglang.srt.layers.utils import copy_or_rebind_param
-
-    w13, w2 = layer.w13_weight, layer.w2_weight
-    if (
-        w13.ndim != 3
-        or w2.ndim != 3
-        or w13.shape[0] != w2.shape[0]
-        or tuple(w13.shape[1:]) != (160, 1280)
-        or tuple(w2.shape[1:]) != (2560, 40)
-        or w13.dtype != torch.uint8
-        or w2.dtype != torch.uint8
-    ):
-        return
-    # Marlin requires N divisible by64. Padding each gate/up half80->96
-    # also gives FC2 a K divisible by32. Checkpoint bytes/scales stay intact;
-    # new columns and FC2 rows represent exact zeros, not requantization.
-    for prefix in ("w13", "w2"):
-        weight = getattr(layer, prefix + "_weight")
-        scales = getattr(layer, prefix + "_weight_scale").view(torch.uint8)
-        if prefix == "w13":
-            weight = torch.cat(
-                [
-                    torch.nn.functional.pad(v, (0, 0, 0, 16))
-                    for v in weight.chunk(2, dim=1)
-                ],
-                dim=1,
-            )
-            scales = torch.cat(
-                [
-                    torch.nn.functional.pad(v, (0, 0, 0, 16))
-                    for v in scales.chunk(2, dim=1)
-                ],
-                dim=1,
-            )
-        else:
-            weight = torch.nn.functional.pad(weight, (0, 8))
-            scales = torch.nn.functional.pad(scales, (0, 1))
-        copy_or_rebind_param(layer, prefix + "_weight", weight)
-        copy_or_rebind_param(
-            layer, prefix + "_weight_scale", scales.view(torch.float8_e4m3fn)
-        )
-
-
 def prepare_nvfp4_moe(original, layer, group_size=None):
     from sglang.srt.layers.utils import copy_or_rebind_param
 
@@ -234,7 +189,6 @@ def prepare_nvfp4_moe(original, layer, group_size=None):
         raise ValueError("The V100 NVFP4 profile requires group_size=16")
     if any(getattr(layer, name, None) is not None for name in ("w13_bias", "w2_bias")):
         raise ValueError("The V100 NVFP4 profile does not support expert bias")
-    pad_nvfp4_expert_width(layer)
     # Match mainline's Marlin workspace contract: four counters per SM.
     layer.workspace = torch.zeros(
         torch.cuda.get_device_properties(layer.w13_weight.device).multi_processor_count
@@ -360,73 +314,21 @@ def moe_runner(original, cls, dispatch_name, runner_name):
         ):
             # The Volta MXFP4 Marlin kernel consumes E8M0 scales directly.
             return fn(dispatch, quant, config)
-        supported = (
-            h.dtype == torch.float16
-            and h.ndim == 2
-            and 1 <= h.shape[0] <= 4
-            and h.shape[1] == 2560
-            and tuple(topk.topk_ids.shape) == (h.shape[0], 10)
-            and tuple(quant.w2_qweight.shape) in ((512, 6, 5120), (512, 10, 5120))
-            and tuple(quant.w13_qweight.shape)
-            == (512, 160, quant.w2_qweight.shape[1] * 64)
-            and quant.w13_scales.dtype == quant.w2_scales.dtype == torch.float8_e4m3fn
-            and quant.weight_bits == 4
-            and quant.w13_qzeros is None
-            and quant.w2_qzeros is None
-            and quant.w13_global_scale is not None
-            and quant.w2_global_scale is not None
-            and quant.expert_map is None
-            and config.num_experts == config.num_local_experts == 512
-            and config.activation == "silu"
-            and config.is_gated
-            and not config.apply_router_weight_on_input
-            and config.swiglu_limit is None
-            and config.gemm1_clamp_limit is None
-            and config.gemm1_alpha is None
-            and config.gemm1_beta is None
-            and config.routed_scaling_factor in (None, 1.0)
-        )
-        if supported:
-            from .kernels.sm70_nvfp4_moe_decode import (
-                sm70_nvfp4_moe_decode,
-                sm70_nvfp4_moe_decode_enabled,
-            )
-
-            if sm70_nvfp4_moe_decode_enabled():
-                from sglang.srt.layers.moe.token_dispatcher.standard import (
-                    StandardCombineInput,
-                )
-
-                output = sm70_nvfp4_moe_decode(
-                    h,
-                    quant.w13_qweight,
-                    quant.w2_qweight,
-                    quant.w13_scales,
-                    quant.w2_scales,
-                    quant.w13_global_scale,
-                    quant.w2_global_scale,
-                    topk.topk_ids.view(-1),
-                    topk.topk_weights.view(-1),
-                )
-                return StandardCombineInput(hidden_states=output)
         if (
             h.is_cuda
             and h.dtype == torch.float16
             and h.ndim == 2
-            and (h.shape[0] > 4 or h.shape[1] != 2560)
             and quant.weight_bits == 4
             and quant.w13_scales.dtype == quant.w2_scales.dtype == torch.float8_e4m3fn
             and torch.cuda.get_device_capability(h.device) == (7, 0)
         ):
-            # GLM and prefill use the explicitly selected SM70 Marlin backend.
+            # GLM NVFP4 uses the explicitly selected SM70 Marlin backend.
             # Its GEMM hook is replaced by marlin_gemm; an unavailable native
             # extension raises instead of choosing a stock newer-GPU kernel.
             return fn(dispatch, quant, config)
         reject_fallback(
-            "moe.nvfp4_decode",
-            "native Qwen MoE requires SGLANG_V100_NVFP4_MOE_DECODE=1, "
-            "FP16 [1..4, 2560], 512 NVFP4 gated experts with intermediate "
-            "size 96 (padded80) or160, topk=10 and default activation/routing options",
+            "moe.marlin_sm70",
+            "SM70 Marlin MoE requires FP16 CUDA inputs with prepared FP8, MXFP4 or NVFP4 scales",
             input=h,
             route_ids=getattr(topk, "topk_ids", None),
             w13=getattr(quant, "w13_qweight", None),

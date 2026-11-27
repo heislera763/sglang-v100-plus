@@ -130,6 +130,7 @@ from sglang.srt.utils.device import (
     cpu_has_amx_support,
     get_available_gpu_memory,
     get_device_memory_capacity,
+    get_device_sm,
     is_float4_e2m1fn_x2,
     is_hip,
     is_npu,
@@ -3447,6 +3448,25 @@ class KVCacheConfigurator:
                 group=get_parallel().world_group.cpu_group,
             )
             token_capacity = tensor.item()
+
+        # On SM70 single-session deployments, refuse to silently shrink an
+        # explicit --max-total-tokens pool after profiling and PP sync.
+        schedule = get_schedule()
+        if (
+            schedule.max_running_requests == 1
+            and user_limit is not None
+            and get_device_sm() == 70
+        ):
+            aligned_capacity = token_capacity // schedule.page_size * schedule.page_size
+            if aligned_capacity < user_limit:
+                raise RuntimeError(
+                    f"Single-session KV reservation requires {user_limit} tokens, "
+                    f"but the profiled, PP-synchronized and page-aligned budget "
+                    f"holds only {aligned_capacity}. Refusing to shrink the "
+                    "requested pool. Check weights, draft/state reservations and "
+                    "runtime headroom; increasing the static fraction cannot "
+                    "create additional physical memory."
+                )
 
         return token_capacity
 

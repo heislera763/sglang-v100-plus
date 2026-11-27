@@ -9,41 +9,6 @@ register_cpu_ci(est_time=5, stage="base-a")
 
 
 class TestV100Profile(CustomTestCase):
-    def test_dflash_window_rejects_unsupported_masks_before_cuda(self):
-        """A causal/masked block cannot silently use common bidirectional support."""
-        import torch
-        from sglang_v100_plus.dflash import forward_attention
-
-        q = torch.empty(8, 4, 128, dtype=torch.float16)
-        ptr = torch.tensor([0, 8], dtype=torch.int32)
-        backend = SimpleNamespace(_v100_dflash=True)
-        args = [
-            q,
-            None,
-            None,
-            None,
-            None,
-            None,
-            ptr,
-            ptr,
-            None,
-            None,
-            False,
-            None,
-            8,
-            1.0,
-            1.0,
-            128**-0.5,
-        ]
-        for field, value in ((9, torch.ones(64)), (10, True), (13, 0.5)):
-            with self.subTest(field=field):
-                invalid = args.copy()
-                invalid[field] = value
-                with self.assertRaisesRegex(ValueError, "geometry/mask"):
-                    forward_attention(
-                        None, backend, None, *invalid, sliding_window_size=2047
-                    )
-
     def _view(self, **overrides):
         values = dict(
             attention_backend="v100_plus",
@@ -242,29 +207,56 @@ class TestV100Profile(CustomTestCase):
                 lower_bound=-5.0,
             )
 
-    def test_frozen_plugin_rounds_glm_verification_state(self):
+    def test_native_recurrent_update_rounds_sm70_verification_state(self):
         import torch
-        from sglang_v100_plus.runtime import round_verify_state
+        from sglang.kernels.ops.attention.linear import fused_sigmoid_gating_recurrent as mod
 
-        original = Mock(return_value="reference")
-        snapshots = torch.empty(1, 4, 16, 128, 128, dtype=torch.float16)
-        result = round_verify_state(
-            original,
-            intermediate_states_buffer=snapshots,
-            HAS_EAGLE_TREE_CUSTOM_ATTN_MASK=False,
-            grid=(1, 32, 16),
-            HV=16,
-            H=16,
-            B=1,
-            K=128,
-            V=128,
-            T=4,
-            IS_KDA=True,
-            DISABLE_STATE_UPDATE=True,
-            q=torch.empty(1, dtype=torch.float16),
-        )
-        self.assertEqual(result, "reference")
-        self.assertTrue(original.call_args.kwargs["QUANTIZE_STATE_EACH_STEP"])
+        captured = {}
+
+        class FakeKernel:
+            def __getitem__(self, grid):
+                captured["grid"] = grid
+
+                def launch(**kwargs):
+                    captured["kwargs"] = kwargs
+
+                return launch
+
+        q = torch.empty(1, 4, 4, 128, dtype=torch.float16)
+        k = torch.empty_like(q)
+        v = torch.empty(1, 4, 12, 128, dtype=torch.float16)
+        a = torch.empty(4, 12, dtype=torch.float16)
+        b = torch.empty_like(a)
+        a_log = torch.zeros(12)
+        bias = torch.zeros(12, dtype=torch.float16)
+        state = torch.empty(1, 12, 128, 128, dtype=torch.float16)
+        snapshots = torch.empty(1, 4, 12, 128, 128, dtype=torch.float16)
+        idx = torch.zeros(1, dtype=torch.int32)
+
+        with (
+            patch.object(mod, "fused_sigmoid_gating_delta_rule_update_kernel", FakeKernel()),
+            patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)),
+            patch("torch.cuda.get_device_capability", return_value=(7, 0)),
+        ):
+            mod.fused_sigmoid_gating_delta_rule_update(
+                A_log=a_log,
+                a=a,
+                dt_bias=bias,
+                softplus_beta=1.0,
+                softplus_threshold=20.0,
+                q=q,
+                k=k,
+                v=v,
+                b=b,
+                initial_state_source=state,
+                initial_state_indices=idx,
+                disable_state_update=True,
+                intermediate_states_buffer=snapshots,
+                intermediate_state_indices=idx,
+                cache_steps=4,
+            )
+        self.assertTrue(captured["kwargs"]["QUANTIZE_STATE_EACH_STEP"])
+        self.assertEqual(captured["kwargs"]["BV"], 8)
 
 
 if __name__ == "__main__":

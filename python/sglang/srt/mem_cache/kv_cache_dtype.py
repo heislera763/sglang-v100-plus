@@ -8,7 +8,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import get_device_sm, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -56,8 +56,15 @@ def configure_kv_cache_dtype(
             isinstance(kv_cache_quant_algo, str)
             and kv_cache_quant_algo.upper() == "FP8"
         ):
-            kv_cache_dtype = fp8_dtype if _is_hip else torch.float8_e4m3fn
-            kv_cache_dtype_str = TORCH_DTYPE_TO_KV_CACHE_STR[kv_cache_dtype]
+            if model_dtype == torch.float16 and get_device_sm() == 70:
+                logger.info(
+                    "SM70 auto KV uses FP16; checkpoint FP8 KV recipe is not "
+                    "auto-enabled on Volta. Weight quantization is unchanged."
+                )
+                kv_cache_dtype = torch.float16
+            else:
+                kv_cache_dtype = fp8_dtype if _is_hip else torch.float8_e4m3fn
+                kv_cache_dtype_str = TORCH_DTYPE_TO_KV_CACHE_STR[kv_cache_dtype]
         else:
             kv_cache_dtype = model_dtype
     elif server_args_kv_cache_dtype == "fp8_e5m2":

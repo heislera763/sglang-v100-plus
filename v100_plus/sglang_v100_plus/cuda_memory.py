@@ -1,31 +1,8 @@
-"""SM70 memory guards for explicit session pools and cold module loads."""
+"""SM70 memory guard for cold Triton module loads."""
 
 import torch
 
-from sglang.srt.runtime_context import get_context, get_exec, get_schedule
-
-
-def require_single_session_capacity(original, configurator, token_capacity):
-    """An explicit one-session reservation must not silently shrink.
-
-    Run the upstream constraint/PP synchronization first so every stage checks
-    the same final capacity. Other serving policies retain upstream semantics.
-    """
-    capacity = original(configurator, token_capacity)
-    schedule = get_schedule()
-    requested = schedule.max_total_tokens
-    if schedule.max_running_requests == 1 and requested is not None:
-        aligned_capacity = capacity // schedule.page_size * schedule.page_size
-        if aligned_capacity < requested:
-            raise RuntimeError(
-                f"Single-session KV reservation requires {requested} tokens, but the "
-                f"profiled, PP-synchronized and page-aligned budget holds only "
-                f"{aligned_capacity}. "
-                "Refusing to shrink the requested pool. Check weights, draft/state "
-                "reservations and runtime headroom; increasing the static fraction "
-                "cannot create additional physical memory."
-            )
-    return capacity
+from sglang.srt.runtime_context import get_context, get_exec
 
 
 def reclaim_for_triton_load(_module, _function, _name, _metadata_group, _hash):

@@ -157,7 +157,7 @@ def blas_supported(x, weight, bias=None):
     if x.dtype == torch.float32:
         return (
             x.ndim == 2
-            and tuple(weight.shape) in ((32, 4096), (128, 6144), (4, 12288))
+            and tuple(weight.shape) in ((32, 4096), (4, 12288))
             and bias is None
         )
     if x.ndim == 2:

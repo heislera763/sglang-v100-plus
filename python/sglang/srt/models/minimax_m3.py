@@ -43,7 +43,7 @@ from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
-    AuxHiddenStatePacker,
+    AuxHiddenStateList,
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -120,7 +120,6 @@ from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
-    get_model,
     get_parallel,
     get_platform,
     get_stream,
@@ -480,12 +479,7 @@ class MiniMaxM3MoE(nn.Module):
         else:
             self.shared_experts = None
 
-        # The BF16 specialization consumes hidden states without a cast. FP16
-        # models must keep the ordinary FP32 router, including its FP32 weights.
-        self.bf16_router_gemm = (
-            envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.get()
-            and get_model().dtype == torch.bfloat16
-        )
+        self.bf16_router_gemm = envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM.get()
         self.gate = ReplicatedLinear(
             config.hidden_size,
             config.num_local_experts,
@@ -1964,7 +1958,7 @@ class MiniMaxM3Model(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
-    ) -> Union[torch.Tensor, PPProxyTensors, Tuple[torch.Tensor, torch.Tensor]]:
+    ) -> Union[torch.Tensor, PPProxyTensors, Tuple[torch.Tensor, list[torch.Tensor]]]:
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 embeds = self.get_input_embeddings()
@@ -1978,9 +1972,7 @@ class MiniMaxM3Model(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
-        aux_hidden_states = AuxHiddenStatePacker.for_batch(
-            forward_batch, len(self.layers_to_capture)
-        )
+        aux_hidden_states = AuxHiddenStateList()
         if forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,
@@ -2027,7 +2019,7 @@ class MiniMaxM3Model(nn.Module):
 
         if len(aux_hidden_states) == 0:
             return hidden_states
-        return hidden_states, aux_hidden_states.finalize()
+        return hidden_states, aux_hidden_states
 
 
 class MiniMaxM3SparseForCausalLM(nn.Module):

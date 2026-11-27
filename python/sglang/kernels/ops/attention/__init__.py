@@ -78,7 +78,6 @@ del _mod, _fn
 for _name in (
     "sparse_attention_v100",
     "dense_attention_v100",
-    "window_attention_v100",
     "recurrent_attention_v100",
 ):
     register_kernel(
@@ -86,21 +85,6 @@ for _name in (
             op=f"attention.{_name}",
             backend=KernelBackend.AOT,
             target=f"sglang.kernels.ops.attention.v100:{_name}",
-            capabilities={CapabilityRequirement.cuda(min_sm=(7, 0), max_sm=(7, 0))},
-        )
-    )
-del _name
-
-for _name in (
-    "minimax_index_scores_sm70",
-    "minimax_sparse_attention_sm70",
-    "minimax_window_attention_sm70",
-):
-    register_kernel(
-        KernelSpec(
-            op=f"attention.{_name}",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.attention.minimax_sparse.sm70:{_name}",
             capabilities={CapabilityRequirement.cuda(min_sm=(7, 0), max_sm=(7, 0))},
         )
     )

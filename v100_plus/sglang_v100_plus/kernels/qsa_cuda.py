@@ -56,12 +56,10 @@ def _load_sm70_cuda_decode_ops():
 
 
 def _cache_storage(cache):
-    """Retain FP16 elements; reinterpret only the legacy E5M2 byte storage."""
+    """SM70 QSA caches stay in FP16."""
     if cache.dtype == torch.float16:
         return cache.contiguous()
-    if cache.dtype == torch.float8_e5m2:
-        return cache.view(torch.uint8).contiguous()
-    raise ValueError("SM70 QSA cache storage must be FP16 or E5M2")
+    raise ValueError("SM70 QSA cache storage must be FP16")
 
 
 def sm70_cuda_qsa_prefill(

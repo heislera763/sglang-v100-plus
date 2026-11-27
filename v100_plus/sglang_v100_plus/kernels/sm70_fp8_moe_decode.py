@@ -101,9 +101,6 @@ def _combine(
     Ids,
     Router,
     Out,
-    LoraAlpha,
-    LoraB,
-    LORA: tl.constexpr,
     H: tl.constexpr,
     TOPK: tl.constexpr,
     SPLITS: tl.constexpr,
@@ -127,15 +124,6 @@ def _combine(
         0,
     )
     down = tl.sum(p, axis=1)
-    if LORA:
-        alpha = tl.load(LoraAlpha + flat_routes, valid, 0).to(tl.float32)
-        b = tl.load(LoraB + experts[:, None] * H + n[None, :], valid[:, None], 0).to(
-            tl.float32
-        )
-        delta = alpha[:, None] * b
-        down = (
-            (down.to(tl.float16).to(tl.float32) + delta).to(tl.float16).to(tl.float32)
-        )
     weights = tl.load(Router + flat_routes, valid, 0)
     weighted = (down * weights[:, None]).to(tl.float16).to(tl.float32)
     result = (tl.sum(weighted, axis=0) * SCALE).to(tl.float16)
@@ -151,7 +139,6 @@ def fp8_moe_decode(
     ids,
     weights,
     *,
-    down_lora=None,
     clamp=None,
     routed_scale=1.0,
     reuse_buffers=False,
@@ -237,12 +224,6 @@ def fp8_moe_decode(
         clamp,
         num_warps=4,
     )
-    alpha = b = None
-    if down_lora is not None:
-        from sglang.kernels.ops.lora.sm70_rank_one import rank_one_coefficients
-
-        a, b = down_lora
-        alpha = rank_one_coefficients(activation, a, ids)
     _partial[(hidden // 64, down_splits, num_routes)](
         activation,
         w2,
@@ -264,9 +245,6 @@ def fp8_moe_decode(
         ids,
         weights,
         out,
-        alpha,
-        b,
-        down_lora is not None,
         hidden,
         topk,
         down_splits,

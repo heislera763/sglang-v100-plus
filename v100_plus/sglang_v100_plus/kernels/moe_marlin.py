@@ -44,35 +44,6 @@ _sm70_marlin_user_tuning = any(os.getenv(name) for name in _SM70_MARLIN_MOE_ENV_
 _sm70_nvfp4_tuning_stage = None
 
 
-def route_block_size(original, hidden, ids, w1, w2, scales):
-    """Keep route alignment and the selected Volta GEMM row tile together."""
-    from sglang.srt.runtime_context import get_schedule
-
-    from ..fp8 import fp8_route_block_size
-
-    if (
-        _IS_SM70
-        and not _sm70_marlin_user_tuning
-        and get_schedule().disable_overlap_schedule
-        and get_schedule().max_running_requests == 1
-        and hidden.is_cuda
-        and hidden.dtype == torch.float16
-        and scales.dtype == torch.float8_e4m3fn
-        and hidden.ndim == 2
-        and hidden.shape[0] >= 1024
-        and hidden.shape[1] == 6144
-        and ids.shape == (hidden.shape[0], 4)
-        and ids.dtype == torch.int32
-        and tuple(w1.shape) == (128, 384, 1536)
-        and tuple(w2.shape) == (128, 24, 12288)
-    ):
-        # Generic alignment picks 48 here, requiring two 32-row CTA tiles.
-        # The cached-input 64-row kernel is faster than both that schedule and
-        # plain 32-row alignment on MiniMax's captured gate/up and down banks.
-        return 64
-    return fp8_route_block_size(original, hidden, ids, w1, w2, scales)
-
-
 def _configure_sm70_nvfp4_stage(
     b_scales: torch.Tensor,
     moe_block_size: int,
@@ -84,10 +55,10 @@ def _configure_sm70_nvfp4_stage(
     """Select measured SM70 NVFP4 geometries before CUDA-graph capture.
 
     marlin_v100 reads these variables synchronously when its host launcher is
-    called.  SGLang captures the resulting kernels in the decode CUDA graph,
-    so there is no environment handling on graph replay. The routed prefill
-    gate/up and down shapes use measured CTA geometries at TP4 and TP8; other
-    shapes clear the override and retain marlin_v100's generic/model selectors.
+    called. SGLang captures the resulting kernels in the decode CUDA graph,
+    so there is no environment handling on graph replay. GLM shapes use
+    measured CTA geometries at TP4 and TP8; other shapes clear the override
+    and retain marlin_v100's generic/model selectors.
     """
 
     global _sm70_nvfp4_tuning_stage
@@ -96,51 +67,10 @@ def _configure_sm70_nvfp4_stage(
 
     stage = None
     values = None
-    if (
-        b_scales.dtype == torch.float8_e4m3fn
-        and moe_block_size == 8
-        and top_k == 10
-        and size_m == 1
-        and size_n == 320
-        and size_k == 2560
-    ):
-        stage = 1
-        values = ("32x64x64x4x32x64x16", "1", "vector_words")
-    elif (
-        b_scales.dtype == torch.float8_e4m3fn
-        and moe_block_size == 32
-        and top_k == 10
-        and 512 <= size_m <= 2048
-        and size_n == 320
-        and size_k == 2560
-    ):
-        stage = 3
-        values = ("32x64x64x4x32x32x32", "1", "vector_words")
-    elif (
-        b_scales.dtype == torch.float8_e4m3fn
-        and moe_block_size == 64
-        and top_k == 1
-        and size_m >= 40960
-        and size_n == 2560
-        and size_k == 160
-    ):
-        stage = 4
-        values = ("64x256x32x4x64x64x32", "1", "vector_words")
-    elif (
-        b_scales.dtype == torch.float8_e4m3fn
-        and moe_block_size == 8
-        and top_k == 1
-        and size_m == 10
-        and size_n == 2560
-        and size_k == 160
-    ):
-        stage = 2
-        values = ("64x256x32x4x64x64x32", "1", "lane_vectors")
-
     # GLM's small decode matrices otherwise use the generic 256x32 N/K
     # tile, leaving too little work in flight. Keep split-K at one: the
     # extension's split path accumulates partials with FP16 atomics.
-    elif b_scales.dtype == torch.float8_e4m3fn and (
+    if b_scales.dtype == torch.float8_e4m3fn and (
         (
             size_m == 1
             and top_k == 1
@@ -154,7 +84,7 @@ def _configure_sm70_nvfp4_stage(
             and (size_n, size_k) == (512, 4096)
         )
     ):
-        stage = 5
+        stage = 1
         values = ("32x64x64x4x32x64x16", "1", "vector_words")
 
     elif (
@@ -171,14 +101,12 @@ def _configure_sm70_nvfp4_stage(
                 and 1024 <= size_m <= 16384
                 and (size_n, size_k) in ((4096, 256), (4096, 512))
             )
-            or (top_k == 4 and size_m >= 1024 and (size_n, size_k) == (768, 6144))
-            or (top_k == 1 and size_m >= 4096 and (size_n, size_k) == (6144, 384))
         )
     ):
         # A 32-row CTA reloads decoded weights for each half of the aligned
         # expert group. Match all 64 rows while retaining the 32-deep K tile
         # and split-K one: captured prefill outputs stay bit-exact.
-        stage = 6
+        stage = 2
         values = ("64x256x32x4x64x64x32", "1", "vector_words")
 
     if stage == _sm70_nvfp4_tuning_stage:
@@ -383,21 +311,6 @@ def moe_wna16_marlin_gemm(
                     and top_k == 1
                     and (size_n, size_k) in ((4096, 256), (4096, 512))
                 )
-                or (
-                    b_q_weight.shape[0] == 128
-                    and (
-                        (
-                            1 <= size_m <= 8
-                            and top_k == 4
-                            and (size_n, size_k) == (768, 6144)
-                        )
-                        or (
-                            size_m in (4, 8, 12, 16, 20, 24, 28, 32)
-                            and top_k == 1
-                            and (size_n, size_k) == (6144, 384)
-                        )
-                    )
-                )
             )
             and a.dtype == torch.float16
             and b_scales.dtype == torch.float8_e4m3fn
@@ -415,7 +328,7 @@ def moe_wna16_marlin_gemm(
                 sm70_nvfp4_routed_gemm,
             )
 
-            # GLM and MiniMax small expert groups share M16/K-major weights;
+            # GLM small expert groups share M16/K-major weights;
             # keep the existing activation, expert sum and Half boundaries.
             # use_atomic_add permits split-K, not accumulation into prior C;
             # this implementation owns the full K reduction and overwrites C.

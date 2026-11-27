@@ -22,14 +22,13 @@ with patch.object(
     sys, "path", [str(Path(__file__).resolve().parents[4] / "v100_plus"), *sys.path]
 ):
     import sglang_v100_plus
-    from sglang_v100_plus import glm_mhc, mqa, qsa, quantization, runtime
+    from sglang_v100_plus import glm_mhc, mqa, qsa, quantization, qwen, runtime
     from sglang_v100_plus.dispatch import (
         V100FallbackError,
         eager_extend,
         in_prefill,
         prefill_scope,
     )
-    from sglang_v100_plus.kernels import sm70_fp8_kv
 
 
 class TestV100StrictDispatch(CustomTestCase):
@@ -73,12 +72,12 @@ class TestV100StrictDispatch(CustomTestCase):
         x = torch.ones(5, 10240, dtype=torch.float16)
         original = lambda owner, tensor: tensor.sum(-1)
         with envs.SGLANG_DEBUG_V100_STRICT_DISPATCH.override(False):
-            torch.testing.assert_close(runtime.mix(original, None, x), x.sum(-1))
+            torch.testing.assert_close(qwen.mix(original, None, x), x.sum(-1))
         with envs.SGLANG_DEBUG_V100_STRICT_DISPATCH.override(True):
             with self.assertRaisesRegex(
                 V100FallbackError, r"qwen.hc_mix.*rows in \(1, 2, 3, 4\).*(5, 10240)"
             ):
-                runtime.mix(original, None, x)
+                qwen.mix(original, None, x)
 
     def test_guarded_fallbacks_fail_before_delegating(self):
         """A missing check at any separate dispatch boundary permits silent work."""
@@ -101,32 +100,9 @@ class TestV100StrictDispatch(CustomTestCase):
                 x @ weight.T,
             ),
             (
-                "moe.top10_router",
-                lambda: runtime.route_top10(
-                    lambda scores, *a, **kw: scores.sum(-1),
-                    x,
-                    None,
-                    10,
-                    scoring_func="softmax",
-                ),
-                x.sum(-1),
-            ),
-            (
                 "qwen.hc_combine",
-                lambda: runtime.combine(
+                lambda: qwen.combine(
                     lambda owner, a, state: a + state[0], None, x, (x, x)
-                ),
-                x + x,
-            ),
-            (
-                "qwen.fp8_kv_store",
-                lambda: runtime.store(
-                    lambda owner, layer, loc, key, value, *a: key + value,
-                    SimpleNamespace(dtype=torch.float16),
-                    None,
-                    None,
-                    x,
-                    x,
                 ),
                 x + x,
             ),
@@ -185,23 +161,8 @@ class TestV100StrictDispatch(CustomTestCase):
         with envs.SGLANG_DEBUG_V100_STRICT_DISPATCH.override(False):
             torch.testing.assert_close(call(dispatch, quant, None), h * 2)
         with envs.SGLANG_DEBUG_V100_STRICT_DISPATCH.override(True):
-            with self.assertRaisesRegex(V100FallbackError, "moe.nvfp4_decode"):
+            with self.assertRaisesRegex(V100FallbackError, "moe.marlin_sm70"):
                 call(dispatch, quant, None)
-
-    def test_cached_missing_cache_operator_cannot_silently_fall_back(self):
-        x = torch.zeros(3, 1, 256, dtype=torch.float16)
-        cache = torch.zeros(4, 1, 256, dtype=torch.uint8)
-        locations = torch.arange(3)
-        with patch.object(sm70_fp8_kv, "_get_op", return_value=None):
-            with envs.SGLANG_DEBUG_V100_STRICT_DISPATCH.override(False):
-                self.assertFalse(
-                    sm70_fp8_kv.write_fp8_e5m2_cache_sm70(x, x, cache, cache, locations)
-                )
-            with envs.SGLANG_DEBUG_V100_STRICT_DISPATCH.override(True):
-                with self.assertRaisesRegex(
-                    V100FallbackError, "operator is unavailable"
-                ):
-                    sm70_fp8_kv.write_fp8_e5m2_cache_sm70(x, x, cache, cache, locations)
 
     def test_qsa_attention_fallback_boundaries(self):
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -273,7 +234,7 @@ class TestV100StrictDispatch(CustomTestCase):
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
         backend = object.__new__(qsa.QwenSparseAttnBackend)
-        cache = torch.zeros(1, 1, 256, dtype=torch.float8_e5m2)
+        cache = torch.zeros(1, 1, 256, dtype=torch.float16)
         backend.token_to_kv_pool = SimpleNamespace(
             get_key_buffer=lambda _: cache, get_value_buffer=lambda _: cache
         )

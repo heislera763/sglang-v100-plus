@@ -1157,9 +1157,6 @@ class DFlashDraftModel(nn.Module):
     shards_context_fc = True
     # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
-    # Runtime adapters may shard the output columns without changing the
-    # checkpoint's logical context-feature projection or its Tensor interface.
-    context_projection_cls = nn.Linear
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
     supports_fc_tp_split = True
@@ -1278,7 +1275,7 @@ class DFlashDraftModel(nn.Module):
                 hidden_size,
             )
         else:
-            self.fc = self.context_projection_cls(
+            self.fc = nn.Linear(
                 self.num_context_features * hidden_size, hidden_size, bias=False
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
@@ -1530,9 +1527,7 @@ class DFlashDraftModel(nn.Module):
                     continue
                 param = params_dict[resolved_name]
                 if resolved_name.endswith("fc.weight"):
-                    if self.is_nemotron_35_draft or isinstance(
-                        self.fc, ColumnParallelLinear
-                    ):
+                    if self.is_nemotron_35_draft:
                         expected_shape = (
                             int(self.config.hidden_size),
                             int(self.num_context_features * self.config.hidden_size),

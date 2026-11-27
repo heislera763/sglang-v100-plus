@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
 from sglang.srt.runtime_context import (
@@ -51,8 +52,7 @@ def eligible(verify_input, batch, grammar_mask, uno_target_max_top_k):
         and not info.is_any_greedy
         and not info.need_min_p_sampling
         and info.sampling_seed is None
-        and info.acc_additive_penalties is None
-        and info.acc_scaling_penalties is None
+        and info.step_penalties is None
         and info.logit_bias is None
         and not info.has_custom_logit_processor
         and not batch.return_logprob
@@ -176,3 +176,51 @@ def sample_graph(
     if key not in graphs:
         graphs[key] = SampleGraph(original, verify_input, batch, logits_output, group)
     return graphs[key].run(verify_input, batch, logits_output)
+
+
+def eagle_sample_graph(
+    original,
+    verify_input,
+    batch,
+    logits_output,
+    grammar_mask=None,
+    uno_target_max_top_k=None,
+    *,
+    watermark=None,
+    simulated_acc_len=None,
+    simulated_acc_len_rng=None,
+    sparse_bonus_argmax=False,
+    local_keys=None,
+    has_custom_logit_processor=False,
+):
+    """Opt-in CUDA graph capture for unpenalized linear EAGLE rejection sampling."""
+    if (
+        envs.SGLANG_OPT_SM70_SPEC_SAMPLE_GRAPH.get()
+        and watermark is None
+        and simulated_acc_len is None
+        and simulated_acc_len_rng is None
+        and not sparse_bonus_argmax
+        and local_keys is None
+        and not has_custom_logit_processor
+    ):
+        return sample_graph(
+            original,
+            verify_input,
+            batch,
+            logits_output,
+            grammar_mask,
+            uno_target_max_top_k=uno_target_max_top_k,
+        )
+    return original(
+        verify_input,
+        batch,
+        logits_output,
+        grammar_mask,
+        uno_target_max_top_k=uno_target_max_top_k,
+        watermark=watermark,
+        simulated_acc_len=simulated_acc_len,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        sparse_bonus_argmax=sparse_bonus_argmax,
+        local_keys=local_keys,
+        has_custom_logit_processor=has_custom_logit_processor,
+    )
