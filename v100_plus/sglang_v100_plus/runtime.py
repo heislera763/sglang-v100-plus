@@ -66,6 +66,7 @@ def install():
         _gather_ple_embedding_from_pinned_kernel,
     )
     from .prefill import model_forward, prepare_attention
+    from .quad_collectives import all_gather as quad_all_gather
     from .qsa import QwenSparseAttnBackend, mqa_decode, project_qk, scoring_dtype
     from .quantization import (
         dense_marlin_gemm,
@@ -275,6 +276,16 @@ def install():
             paired_all_reduce,
             HookType.AROUND,
         ),
+        (
+            "sglang.srt.distributed.parallel_state.GroupCoordinator._all_gather_into_tensor",
+            quad_all_gather,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.model_executor.model_runner.ModelRunner.init_attention_backends",
+            init_quad_collectives,
+            HookType.AROUND,
+        ),
         # GLM-5.3-Flash (CSF32, mHC, DSA pool4, paired prefill)
         (
             "sglang.srt.models.glm5_next.Glm5NextForConditionalGeneration.load_weights",
@@ -389,6 +400,14 @@ def install():
         HookRegistry.register(target, replacement, kind)
     global REQUIRED_HOOKS
     REQUIRED_HOOKS = frozenset(target for target, _, _ in hooks)
+
+
+def init_quad_collectives(original, runner, *args, **kwargs):
+    from .quad_collectives import initialize
+
+    result = original(runner, *args, **kwargs)
+    initialize(runner)
+    return result
 
 
 def apply_unquant(original, self, layer, x, bias=None):
