@@ -4373,9 +4373,16 @@ class DeepseekSparseAttnBackend(
         from sglang.kernels.ops.attention.dsa.sm70_sparse_mla import sparse_mla_sm70
 
         rows, width = page_table_1.shape
-        # One Hy4 request plus up to three drafts is cheaper as gathered
-        # GEMMs than as split-attention partials and a second reduction.
-        if rows <= 4 and (q_all.shape[1], width) in ((4, 2048), (8, 512)):
+        # Small Hy4 decode/verification blocks are much faster as gathered
+        # Tensor Core GEMMs than as split-attention partials and a second reduction.
+        if rows <= 8 and (q_all.shape[1], width) in (
+            (4, 2048),
+            (4, 2176),
+            (8, 512),
+            (8, 2048),
+            (8, 2176),
+            (16, 512),
+        ):
             split = False
         lengths = topk_length
         if lengths is None or lengths.shape != (rows,):

@@ -12,12 +12,15 @@ import torch
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
     },
 )
-def _index_score_kernel(shared_keys, capacity, heads=32, has_starts=False):
+def _index_score_kernel(
+    shared_keys, capacity, heads=32, has_starts=False, rows_per_block=None
+):
     rows = T.dynamic("rows")
     if shared_keys:
         capacity = T.dynamic("capacity")
     banks = 1 if shared_keys else rows
-    rows_per_block = 2 if shared_keys else 1
+    if rows_per_block is None:
+        rows_per_block = 2 if shared_keys else 1
     dim, block = 128, 64
     bounds_per_row = 2 if has_starts else 1
 
@@ -38,11 +41,18 @@ def _index_score_kernel(shared_keys, capacity, heads=32, has_starts=False):
             dots = T.alloc_fragment([heads, block], T.float32)
             result = T.alloc_fragment([block], T.float32)
             first = group * rows_per_block
-            last = T.min(first + rows_per_block - 1, rows - 1)
             bank = 0 if shared_keys else first
-            longest = T.min(capacity, T.max(0, T.max(L[first], L[last])))
+            longest = T.alloc_var(T.int32)
+            earliest = T.alloc_var(T.int32)
+            longest = 0
+            earliest = capacity if has_starts else 0
+            for item in T.serial(rows_per_block):
+                row = first + item
+                if row < rows:
+                    longest = T.max(longest, T.min(capacity, T.max(0, L[row])))
+                    if has_starts:
+                        earliest = T.min(earliest, L[rows + row])
             start = tile * block
-            earliest = T.min(L[rows + first], L[rows + last]) if has_starts else 0
             if start < longest and start + block > earliest:
                 for n, d in T.Parallel(block, dim):
                     ks[n, d] = T.if_then_else(
@@ -140,8 +150,13 @@ def mqa_logits_sm70(query, keys, key_scales, weights, lengths, starts=None):
         bounds = lengths.reshape(-1).contiguous()
         if starts is not None:
             bounds = torch.cat((bounds, starts.reshape(-1)))
+        rows_per_block = 8 if (shared and capacity > 8192 and rows >= 4) else (2 if shared else 1)
         _index_score_kernel(
-            shared, None if shared else capacity, query.shape[1], starts is not None
+            shared,
+            None if shared else capacity,
+            query.shape[1],
+            starts is not None,
+            rows_per_block,
         )(
             query,
             keys.reshape(banks, capacity, 128),

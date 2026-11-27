@@ -216,3 +216,44 @@ def test_hy4_flash_row_layout_and_window_indexer_cache(monkeypatch):
     out1 = indexer1(None, q_lora, None, batch, layer_id=1)
     assert len(calls) == 1
     assert out0 is out1
+
+
+def test_dfly_greedy_packs_single_all_gather(monkeypatch):
+    from sglang.srt.models import hunyuan_v4_flash_dfly as dfly_mod
+
+    gather_calls = []
+
+    class FakeTPGroup:
+        world_size = 4
+
+        def all_gather_into_tensor(self, output, input_tensor):
+            gather_calls.append(tuple(input_tensor.shape))
+            rows = input_tensor.shape[0]
+            # Construct 4 ranks with distinct maxima so rank 2 wins row 0 and rank 1 wins row 1.
+            vals = torch.tensor(
+                [[1.0, 2.0], [1.5, 9.0], [8.0, 3.0], [4.0, 5.0]], dtype=torch.float32
+            )[:, :rows]
+            ids = torch.tensor(
+                [[10, 20], [110, 120], [210, 220], [310, 320]], dtype=torch.int32
+            )[:, :rows]
+            packed = torch.stack((vals.view(torch.int32), ids), dim=-1).reshape(-1, 2)
+            output.copy_(packed)
+
+    monkeypatch.setattr(
+        dfly_mod, "get_parallel", lambda: SimpleNamespace(tp_group=FakeTPGroup())
+    )
+    monkeypatch.setattr(
+        dfly_mod.torch, "mm", lambda a, b, out_dtype=None: (a @ b).to(out_dtype or a.dtype)
+    )
+    model = SimpleNamespace(
+        lm_head=SimpleNamespace(
+            shard_indices=SimpleNamespace(
+                num_org_elements=4, org_vocab_start_index=100
+            ),
+            weight=torch.randn(4, 8, dtype=torch.float32),
+        )
+    )
+    hidden = torch.randn(2, 8, dtype=torch.float32)
+    result = dfly_mod.HYV4FlashDFly._greedy(model, hidden)
+    assert gather_calls == [(2, 2)]
+    assert result.tolist() == [210, 120]

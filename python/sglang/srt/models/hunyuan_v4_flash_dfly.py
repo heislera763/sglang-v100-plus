@@ -61,6 +61,10 @@ class HYV4FlashDFlyLayer(nn.Module):
             alt_stream=None,
             external_indexer=self.indexer,
         )
+        # build_draft_topk appends each draft row's new verify slot onto the
+        # shared packed target history, so single-request verify rows share one
+        # causal key bank under SM70 ordered_window attention.
+        self.self_attn.attn_mqa.dsa_ordered_window = None
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -176,6 +180,8 @@ class HYV4FlashDFly(nn.Module):
             HYV4FlashDFlyLayer(config, i, target_layer, quant_config)
             for i, target_layer in enumerate(dfly_config.target_kv_layers)
         )
+        for layer in self.layers:
+            layer.self_attn.attn_mqa.dsa_ordered_window = dfly_config.draft_index_topk
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mtp_fusion = HYV4FlashDFlyFusion(config)
         self.hidden_correction = HYV4FlashDFlyHiddenCorrection(config)
@@ -274,22 +280,40 @@ class HYV4FlashDFly(nn.Module):
         return torch.stack(drafts, dim=1)
 
     def _greedy(self, hidden: torch.Tensor) -> torch.Tensor:
+        from sglang.kernels.ops.gemm.sm70_fp16_gemv_argmax import (
+            sm70_fp16_gemv_argmax,
+            sm70_fp16_gemv_argmax_supported,
+        )
+
         head = self.lm_head
         shard = head.shard_indices
         weight = head.weight[: shard.num_org_elements]
+        tp_group = get_parallel().tp_group
+        rows = hidden.shape[0]
+        if sm70_fp16_gemv_argmax_supported(hidden, weight):
+            packed = sm70_fp16_gemv_argmax(hidden, weight, shard.org_vocab_start_index)
+            if tp_group.world_size == 1:
+                return packed[:, 1].to(torch.long)
+            gathered = packed.new_empty((tp_group.world_size, 2))
+            tp_group.all_gather_into_tensor(gathered, packed)
+            best = gathered[:, 0].view(torch.float32).argmax(dim=0)
+            return gathered[:, 1].gather(0, best.view(1)).to(torch.long)
+
         logits = torch.mm(hidden, weight.T, out_dtype=torch.float32)
         local_max, local_arg = logits.max(dim=-1)
         local_ids = local_arg + shard.org_vocab_start_index
-        tp_group = get_parallel().tp_group
         if tp_group.world_size == 1:
             return local_ids
-        rows = hidden.shape[0]
-        maxes = local_max.new_empty((tp_group.world_size * rows,))
-        ids = local_ids.new_empty((tp_group.world_size * rows,))
-        tp_group.all_gather_into_tensor(maxes, local_max.contiguous())
-        tp_group.all_gather_into_tensor(ids, local_ids.contiguous())
-        best = maxes.view(-1, rows).argmax(dim=0)
-        return ids.view(-1, rows).gather(0, best[None]).squeeze(0)
+        # Pack (max_f32_bits, global_id_i32) into one all-gather per draft step.
+        packed = torch.stack(
+            (local_max.view(torch.int32), local_ids.to(torch.int32)), dim=-1
+        ).contiguous()
+        gathered = packed.new_empty((tp_group.world_size * rows, 2))
+        tp_group.all_gather_into_tensor(gathered, packed)
+        maxes = gathered[:, 0].view(torch.float32).view(-1, rows)
+        ids = gathered[:, 1].view(-1, rows)
+        best = maxes.argmax(dim=0)
+        return ids.gather(0, best[None]).squeeze(0).to(local_ids.dtype)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())
