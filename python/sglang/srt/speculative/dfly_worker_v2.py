@@ -66,6 +66,14 @@ class DFlyWorkerV2(BaseSpecWorker):
         self._block_offsets = torch.arange(
             self.block_size, dtype=torch.int64, device=self.device
         )
+        self._bs1_block_ids = torch.empty(
+            (1, self.block_size), dtype=torch.int64, device=self.device
+        )
+        if self.dfly_config is not None:
+            self._bs1_block_ids[:, 1:].fill_(self.dfly_config.mask_token_id)
+        self._bs1_positions = torch.empty(
+            (1, self.block_size), dtype=torch.int64, device=self.device
+        )
         self._max_rows = self._max_verify_rows()
         self._topk_capture = (
             self._bind_topk_capture() if self.dfly is not None else None
@@ -198,7 +206,9 @@ class DFlyWorkerV2(BaseSpecWorker):
                 runner.load_batch(fwd)
                 fwd.mark_forward_metadata_ready(replan_equivalent=True)
                 graph.replay()
-                fwd.input_ids.copy_(static.input_ids)
+                # static.input_ids already holds the proposed tokens; broadcast
+                # directly from it and alias fwd.input_ids to avoid two copies.
+                fwd.input_ids = static.input_ids[: fwd.input_ids.shape[0]]
             else:
                 backend = self.model_runner.attn_backend
                 with forward_context(ForwardContext(backend), forward_batch=fwd):
@@ -275,21 +285,46 @@ class DFlyWorkerV2(BaseSpecWorker):
             return target_out
         logits_output = target_out.logits_output
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
-        num_correct_drafts, bonus = self._accept(
+        num_correct_drafts, bonus, packed_accept = self._accept(
             batch, draft_input, candidates, logits_output.next_token_logits
         )
-        out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
-        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        wire_pack = None
+        if (
+            packed_accept is not None
+            and candidates.is_cuda
+            and torch.cuda.get_device_capability(candidates.device) == (7, 0)
+            and 1 <= bs <= 4
+            and 1 <= width <= 16
+        ):
+            from sglang.kernels.ops.speculative.sm70_dflash_chain_sample import (
+                sm70_dflash_commit_pack,
+            )
+
+            out_tokens, commit_lens, new_seq_lens, source_rows, wire_pack = (
+                sm70_dflash_commit_pack(
+                    candidates,
+                    packed_accept,
+                    prefix_lens,
+                    write_wire_pack=(self.pp_group.world_size == 2 and bs == 1),
+                )
+            )
+        else:
+            out_tokens, commit_lens = commit_accept(
+                candidates, num_correct_drafts, bonus
+            )
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+            source_rows = (
+                torch.arange(bs, device=self.device) * width + num_correct_drafts
+            )
         if on_publish is not None:
             on_publish(new_seq_lens)
         if batch.return_logprob:
             compute_spec_logprobs(
                 batch, logits_output, out_tokens.reshape(-1), chain_stride=width
             )
-        source_rows = torch.arange(bs, device=self.device) * width + num_correct_drafts
         self._commit_state(batch, logits_output.hidden_states, source_rows)
         logits_output.hidden_states = None
-        return GenerationBatchResult(
+        res = GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=out_tokens.reshape(-1),
             accept_lens=commit_lens,
@@ -303,17 +338,30 @@ class DFlyWorkerV2(BaseSpecWorker):
             indexer_topk_output=target_out.indexer_topk_output,
             kv_weight_version_record=target_out.kv_weight_version_record,
         )
+        if wire_pack is not None:
+            res._v100_dfly_wire_pack = wire_pack
+        return res
 
     def _prepare_verify(
         self, batch: ScheduleBatch, draft_input: DFlashDraftInputV2
     ) -> ForwardBatch:
         bs = len(batch.seq_lens)
         width = self.block_size
-        block_ids = torch.empty((bs, width), dtype=torch.int64, device=self.device)
-        if self.dfly is not None:
-            block_ids[:, 1:].fill_(self.dfly_config.mask_token_id)
-            block_ids[:, 0] = draft_input.bonus_tokens
-        positions = batch.seq_lens.to(torch.int64)[:, None] + self._block_offsets
+        if bs == 1:
+            block_ids = self._bs1_block_ids
+            if self.dfly is not None:
+                block_ids[:, 0].copy_(draft_input.bonus_tokens)
+            positions = torch.add(
+                batch.seq_lens.to(torch.int64)[:, None],
+                self._block_offsets,
+                out=self._bs1_positions,
+            )
+        else:
+            block_ids = torch.empty((bs, width), dtype=torch.int64, device=self.device)
+            if self.dfly is not None:
+                block_ids[:, 1:].fill_(self.dfly_config.mask_token_id)
+                block_ids[:, 0] = draft_input.bonus_tokens
+            positions = batch.seq_lens.to(torch.int64)[:, None] + self._block_offsets
         batch.out_cache_loc = assign_extend_cache_locs_func(
             req_pool_indices=batch.req_pool_indices,
             req_to_token=self.model_runner.req_to_token_pool.req_to_token,
@@ -354,6 +402,24 @@ class DFlyWorkerV2(BaseSpecWorker):
                 has_custom_logit_processor=sampling_info.has_custom_logit_processor,
             )
         if sampling_info is not None and not sampling_info.is_all_greedy:
+            from sglang.kernels.ops.speculative.sm70_dflash_chain_sample import (
+                sm70_dflash_chain_sample,
+                sm70_dflash_chain_sample_supported,
+            )
+
+            if sm70_dflash_chain_sample_supported(
+                candidates, next_token_logits, sampling_info
+            ):
+                spec = get_spec()
+                packed = sm70_dflash_chain_sample(
+                    candidates,
+                    next_token_logits,
+                    sampling_info.temperatures,
+                    threshold_single=float(spec.speculative_accept_threshold_single),
+                    threshold_acc=float(spec.speculative_accept_threshold_acc),
+                )
+                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, packed)
+                return packed[:, 0], packed[:, 1], packed
             if not is_dflash_sampling_verify_available():
                 raise RuntimeError(
                     "DFLY sampled verification requires a target-only sampling kernel."
@@ -367,14 +433,17 @@ class DFlyWorkerV2(BaseSpecWorker):
                     uniform_top_k_value=draft_input.uniform_top_k_value,
                 )
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
-            self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
-            return num_correct_drafts, bonus
+            packed = torch.stack(
+                (num_correct_drafts.to(torch.int64), bonus.to(torch.int64)), dim=1
+            )
+            self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, packed)
+            return packed[:, 0], packed[:, 1], packed
         target_predict = torch.argmax(next_token_logits, dim=-1).view(candidates.shape)
         self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_GREEDY, target_predict)
-        return compute_dflash_correct_drafts_and_bonus(
+        num_correct_drafts, bonus = compute_dflash_correct_drafts_and_bonus(
             candidates=candidates, target_predict=target_predict
         )
+        return num_correct_drafts, bonus, None
 
     def _commit_state(self, batch, hidden_states, source_rows) -> None:
         self.state.write(

@@ -55,10 +55,15 @@ def install():
     from .paired_prefill import all_reduce as paired_all_reduce
     from .paired_prefill import model_forward as paired_model_forward
     from .pipeline import (
+        broadcast_reqs,
         initialize_local_output,
+        pull_raw_reqs,
         receive_output,
+        recv_proxy,
         send_output,
         send_output_dict,
+        send_proxy,
+        send_reqs,
         set_local_relay,
     )
     from .ple import (
@@ -238,6 +243,31 @@ def install():
         (
             "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_spec_set_relay",
             set_local_relay,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_send_reqs_to_next_stage",
+            send_reqs,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.managers.scheduler_components.request_receiver.RequestReceiver._pull_raw_reqs",
+            pull_raw_reqs,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.managers.scheduler_components.request_receiver.RequestReceiver._broadcast_reqs_across_ranks",
+            broadcast_reqs,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_send_proxy_to_next_stage",
+            send_proxy,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_recv_proxy_tensors",
+            recv_proxy,
             HookType.AROUND,
         ),
         (

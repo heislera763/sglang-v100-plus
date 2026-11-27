@@ -18,6 +18,7 @@ from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils.device import is_pin_memory_available
 
 _OVERLAP_PLAN_STREAMS: dict[str, torch.cuda.Stream] = {}
+_PREPARE_LENGTH_BUFFER_CACHE: dict[str, dict[str, torch.Tensor]] = {}
 
 
 def _get_overlap_plan_stream(
@@ -69,13 +70,22 @@ class DFlashDraftInputV2(SpecInput):
     def _ensure_prepare_length_buffers(
         self, bs: int, device: torch.device | str
     ) -> None:
+        dev_key = str(device)
+        cached = _PREPARE_LENGTH_BUFFER_CACHE.get(dev_key)
+        if cached is not None and self._prepare_batch_seq_lens_cpu_buf is None:
+            self._prepare_batch_seq_lens_cpu_buf = cached["batch_cpu"]
+            self._prepare_cur_kv_lens_cpu_buf = cached["cur_cpu"]
+            self._prepare_nxt_kv_lens_cpu_buf = cached["nxt_cpu"]
+            self._prepare_cur_kv_lens_gpu_buf = cached["cur_gpu"]
+            self._prepare_nxt_kv_lens_gpu_buf = cached["nxt_gpu"]
+
         pin_memory = is_pin_memory_available(device)
 
         def needs_cpu_alloc(buf: Optional[torch.Tensor]) -> bool:
             return buf is None or buf.numel() < bs
 
         def needs_gpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs or str(buf.device) != str(device)
+            return buf is None or buf.numel() < bs or str(buf.device) != dev_key
 
         def grown_capacity(buf: Optional[torch.Tensor]) -> int:
             current = 0 if buf is None else int(buf.numel())
@@ -83,6 +93,7 @@ class DFlashDraftInputV2(SpecInput):
 
         # The three CPU scratch buffers grow together; capacity is the only
         # invariant (batch is int64 non-pinned, cur/nxt are int32 pinned).
+        allocated = False
         if needs_cpu_alloc(self._prepare_batch_seq_lens_cpu_buf):
             capacity = grown_capacity(self._prepare_batch_seq_lens_cpu_buf)
             self._prepare_batch_seq_lens_cpu_buf = torch.empty(
@@ -94,6 +105,7 @@ class DFlashDraftInputV2(SpecInput):
             self._prepare_nxt_kv_lens_cpu_buf = torch.empty(
                 (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
             )
+            allocated = True
 
         if needs_gpu_alloc(self._prepare_cur_kv_lens_gpu_buf):
             capacity = grown_capacity(self._prepare_cur_kv_lens_gpu_buf)
@@ -103,6 +115,16 @@ class DFlashDraftInputV2(SpecInput):
             self._prepare_nxt_kv_lens_gpu_buf = torch.empty(
                 (capacity,), dtype=torch.int32, device=device
             )
+            allocated = True
+
+        if allocated or cached is None:
+            _PREPARE_LENGTH_BUFFER_CACHE[dev_key] = {
+                "batch_cpu": self._prepare_batch_seq_lens_cpu_buf,
+                "cur_cpu": self._prepare_cur_kv_lens_cpu_buf,
+                "nxt_cpu": self._prepare_nxt_kv_lens_cpu_buf,
+                "cur_gpu": self._prepare_cur_kv_lens_gpu_buf,
+                "nxt_gpu": self._prepare_nxt_kv_lens_gpu_buf,
+            }
 
     @classmethod
     def create_idle_input(cls, device: torch.device) -> "DFlashDraftInputV2":

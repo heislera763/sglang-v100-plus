@@ -59,6 +59,15 @@ def initialize_local_output(original, scheduler):
         and (scheduler.spec_algorithm.is_none() or local_spec)
     )
     scheduler._v100_pp_local_outputs = deque() if enabled else None
+    shm = None
+    if enabled:
+        from .pp_shm import maybe_create_pp2_shm
+
+        shm = maybe_create_pp2_shm(scheduler)
+    scheduler._v100_pp_shm = shm
+    receiver = getattr(scheduler, "request_receiver", None)
+    if receiver is not None:
+        receiver._v100_pp_shm = shm
 
 
 def send_output(
@@ -89,6 +98,11 @@ def receive_output(original, scheduler):
     if local is None:
         return original(scheduler)
     if not scheduler.pp_group.is_last_rank:
+        shm = getattr(scheduler, "_v100_pp_shm", None)
+        if shm is not None and scheduler.spec_algorithm.is_dfly():
+            fast = shm.recv_dfly_output()
+            if fast is not None:
+                return fast, None
         tensors, event = original(scheduler)
         if "__v100_pp_output_layout__" in tensors:
             if event is not None:
@@ -121,12 +135,21 @@ def send_output_dict(
         and scheduler.pp_group.is_last_rank
         and msg_type == "output"
     ):
+        shm = getattr(scheduler, "_v100_pp_shm", None)
+        if shm is not None and scheduler.spec_algorithm.is_dfly():
+            if shm.can_fast_send_dfly_output(tensor_dict):
+                from .pp_shm import _SHM_SENT_WORK
+
+                shm.send_dfly_output_fast(tensor_dict, ready_event)
+                return _SHM_SENT_WORK
+            shm.send_dfly_output_fallback()
         # Only the last stage samples/accepts; stage zero needs the tree and
         # commit metadata, not its full-vocabulary proposal probabilities.
         # Keep exact q in the retained result. Copy the dictionary so omitting
         # it from the wire cannot remove it from the last stage's next verify.
         tensor_dict = tensor_dict.copy()
         tensor_dict.pop("spec_next_draft_probs", None)
+        tensor_dict.pop("__v100_dfly_wire_pack__", None)
         import torch
 
         leaves = []
@@ -146,6 +169,89 @@ def send_output_dict(
         msg_type=msg_type,
         ready_event=ready_event,
     )
+
+
+def send_reqs(original, scheduler, recv_reqs):
+    shm = getattr(scheduler, "_v100_pp_shm", None)
+    if shm is None:
+        return original(scheduler, recv_reqs)
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    is_leader = parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
+    if not recv_reqs:
+        if is_leader:
+            shm.send_req_flag(False)
+        work = scheduler._pp_verdict_send_work
+        scheduler._pp_verdict_send_work = []
+        return work
+    if is_leader:
+        shm.send_req_flag(True)
+    return original(scheduler, recv_reqs)
+
+
+def pull_raw_reqs(original, receiver):
+    shm = getattr(receiver, "_v100_pp_shm", None)
+    if shm is not None:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        if (
+            parallel.pp_rank != 0
+            and parallel.attn_tp_rank == 0
+            and parallel.attn_cp_rank == 0
+        ):
+            if shm.recv_req_flag() == 0:
+                return []
+    return original(receiver)
+
+
+def broadcast_reqs(original, receiver, recv_reqs, local_reqs=None):
+    shm = getattr(receiver, "_v100_pp_shm", None)
+    if shm is not None and shm.tp_recv_exchange is not None:
+        from sglang.srt.managers.scheduler_components.request_receiver import (
+            _broadcast_via_exchange,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        if not parallel.attn_dp_enabled and parallel.tp_size > 1:
+            merged = (
+                [*recv_reqs, *(local_reqs or [])] if recv_reqs is not None else None
+            )
+            return _broadcast_via_exchange(
+                merged,
+                exchange=shm.tp_recv_exchange,
+                tp_group=parallel.tp_group,
+            )
+    return original(receiver, recv_reqs, local_reqs)
+
+
+def send_proxy(original, scheduler, result):
+    shm = getattr(scheduler, "_v100_pp_shm", None)
+    if shm is not None and not scheduler.pp_group.is_last_rank:
+        work = shm.send_proxy_fast(
+            scheduler,
+            result.pp_hidden_states_proxy_tensors.tensors,
+            scheduler.launch_event,
+        )
+        if work is not None:
+            scheduler.send_proxy_work = work
+            scheduler.send_proxy_requires_forward_fence = result.can_run_cuda_graph
+            return
+    return original(scheduler, result)
+
+
+def recv_proxy(original, scheduler):
+    shm = getattr(scheduler, "_v100_pp_shm", None)
+    if shm is not None and not scheduler.pp_group.is_first_rank:
+        fast = shm.recv_proxy_fast(scheduler)
+        if fast is not None:
+            from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+            tensor_dict, scheduler.pp_proxy_recv_event = fast
+            return PPProxyTensors(tensor_dict)
+    return original(scheduler)
 
 
 def pack_output(tensors):

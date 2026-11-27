@@ -982,6 +982,9 @@ class SchedulerPPMixin:
             tensor_dict["spec_accept_lens"] = result.accept_lens
             tensor_dict["spec_new_seq_lens"] = result.new_seq_lens
             tensor_dict["spec_bonus_tokens"] = result.next_draft_input.bonus_tokens
+            wire_pack = getattr(result, "_v100_dfly_wire_pack", None)
+            if wire_pack is not None and getattr(self, "_v100_pp_shm", None) is not None:
+                tensor_dict["__v100_dfly_wire_pack__"] = wire_pack
             if result.accept_index is not None:
                 # Relayed recurrent commits also need chain accept indices.
                 tensor_dict["spec_accept_index"] = result.accept_index
@@ -1257,9 +1260,17 @@ class SchedulerPPMixin:
             accept_lens_gpu = pp_outputs["spec_accept_lens"]
             next_token_ids_cpu = None
             accept_lens_cpu = None
+            host_scalars = pp_outputs.tensors.get("__v100_host_scalars__")
             if live_rids == fwd_rids:
                 batch.seq_lens = new_seq_lens
-                if (
+                if host_scalars is not None:
+                    new_seq_lens_cpu_h, next_token_ids_cpu, accept_lens_cpu = (
+                        host_scalars
+                    )
+                    if batch.seq_lens_cpu is not None:
+                        batch.seq_lens_cpu = new_seq_lens_cpu_h
+                        batch.seq_lens_sum = int(new_seq_lens_cpu_h.sum())
+                elif (
                     batch.seq_lens_cpu is not None
                     and new_seq_lens.is_cuda
                     and next_token_ids_gpu.is_cuda

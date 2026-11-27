@@ -1544,7 +1544,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # Split text-only and mixed batches here because SpecV2 text-only batches can avoid an extra D2H.
         if all(mm_input is None for mm_input in mm_inputs):
             self.mrope_positions = (
-                seq_positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
+                seq_positions.to(torch.int64).unsqueeze(0).expand(3, -1)
             )
             return
         mrope_deltas = [

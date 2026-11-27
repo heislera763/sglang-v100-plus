@@ -2080,9 +2080,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
         ):
             return
-        if prefilled is None or forward_batch.input_ids is not prefilled[0]:
+        if (
+            (prefilled is None or forward_batch.input_ids is not prefilled[0])
+            and forward_batch.input_ids.data_ptr() != self.buffers.input_ids.data_ptr()
+        ):
             self.buffers.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
-        if prefilled is None or forward_batch.positions is not prefilled[1]:
+        if (
+            (prefilled is None or forward_batch.positions is not prefilled[1])
+            and forward_batch.positions.data_ptr() != self.buffers.positions.data_ptr()
+        ):
             self.buffers.positions[: self.raw_num_token].copy_(forward_batch.positions)
         if prefilled is not None:
             self._note_prefilled_input_skip()

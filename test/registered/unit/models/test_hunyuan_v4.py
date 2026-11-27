@@ -257,3 +257,91 @@ def test_dfly_greedy_packs_single_all_gather(monkeypatch):
     result = dfly_mod.HYV4FlashDFly._greedy(model, hidden)
     assert gather_calls == [(2, 2)]
     assert result.tolist() == [210, 120]
+
+
+def test_dflash_draft_input_reuses_cached_length_buffers():
+    from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
+
+    a = make_draft_input_v2(
+        bonus_tokens=torch.tensor([1]), new_seq_lens=torch.tensor([8], dtype=torch.int32)
+    )
+    a._ensure_prepare_length_buffers(1, "cpu")
+    b = make_draft_input_v2(
+        bonus_tokens=torch.tensor([2]), new_seq_lens=torch.tensor([9], dtype=torch.int32)
+    )
+    b._ensure_prepare_length_buffers(1, "cpu")
+    assert b._prepare_batch_seq_lens_cpu_buf is a._prepare_batch_seq_lens_cpu_buf
+    assert b._prepare_cur_kv_lens_cpu_buf is a._prepare_cur_kv_lens_cpu_buf
+    assert b._prepare_nxt_kv_lens_cpu_buf is a._prepare_nxt_kv_lens_cpu_buf
+    assert b._prepare_cur_kv_lens_gpu_buf is a._prepare_cur_kv_lens_gpu_buf
+    assert b._prepare_nxt_kv_lens_gpu_buf is a._prepare_nxt_kv_lens_gpu_buf
+
+
+def test_sm70_dflash_chain_sample_and_commit_pack_parity():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        return
+    from sglang.kernels.ops.speculative.sm70_dflash_chain_sample import (
+        sm70_dflash_chain_sample,
+        sm70_dflash_chain_sample_supported,
+        sm70_dflash_commit_pack,
+    )
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+    from sglang.srt.speculative.dflash_utils import (
+        commit_accept,
+        compute_dflash_sampling_correct_drafts_and_bonus,
+    )
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator(device=device).manual_seed(123)
+    bs, width, vocab = 1, 7, 1024
+    logits = torch.randn((bs * width, vocab), device=device, dtype=torch.float32, generator=gen) * 2.5
+    logits[:, :128] = float("-inf")
+    cands = torch.randint(128, vocab, (bs, width), device=device, dtype=torch.int64, generator=gen)
+    sbi = SamplingBatchInfo(
+        temperatures=torch.tensor([[0.9]], device=device, dtype=torch.float32),
+        top_ps=torch.tensor([1.0], device=device, dtype=torch.float32),
+        top_ks=torch.tensor([-1], device=device, dtype=torch.int32),
+        min_ps=torch.tensor([0.0], device=device, dtype=torch.float32),
+        is_all_greedy=False,
+        need_top_p_sampling=False,
+        need_top_k_sampling=False,
+        need_min_p_sampling=False,
+        vocab_size=vocab,
+    )
+    assert sm70_dflash_chain_sample_supported(cands, logits, sbi)
+    for _ in range(32):
+        c1 = torch.rand((bs, width), device=device, generator=gen)
+        c2 = torch.rand((bs,), device=device, generator=gen)
+        ref_n, ref_b = compute_dflash_sampling_correct_drafts_and_bonus(
+            candidates=cands,
+            next_token_logits=logits,
+            sampling_info=sbi,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+            uniform_samples=c1,
+            uniform_samples_for_final_sampling=c2,
+        )
+        packed = sm70_dflash_chain_sample(
+            cands,
+            logits,
+            sbi.temperatures,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+            uniform_samples=c1,
+            uniform_samples_for_final_sampling=c2,
+        )
+        assert torch.equal(packed[:, 0], ref_n.to(torch.int64))
+        assert torch.equal(packed[:, 1], ref_b.to(torch.int64))
+        prefix = torch.tensor([8192], device=device, dtype=torch.int32)
+        ref_out, ref_cl = commit_accept(cands, ref_n, ref_b)
+        out, cl, nsl, sr, wp = sm70_dflash_commit_pack(
+            cands, packed, prefix, write_wire_pack=True
+        )
+        assert torch.equal(out, ref_out)
+        assert torch.equal(cl, ref_cl)
+        assert nsl.dtype == torch.int32 and nsl.item() == 8192 + ref_cl.item()
+        assert sr.item() == ref_n.item()
+        assert torch.equal(wp[:width], out[0])
+        assert wp[width].item() == ref_cl.item()
+        assert wp[width + 1].item() == nsl.item()
+        assert wp[width + 2].item() == ref_b.item()

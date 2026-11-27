@@ -23,11 +23,16 @@ with patch.object(
     sys, "path", [str(Path(__file__).resolve().parents[4] / "v100_plus"), *sys.path]
 ):
     from sglang_v100_plus.pipeline import (
+        broadcast_reqs,
         initialize_local_output,
         pack_output,
+        pull_raw_reqs,
         receive_output,
+        recv_proxy,
         send_output,
         send_output_dict,
+        send_proxy,
+        send_reqs,
         set_local_relay,
         unpack_output,
     )
@@ -696,6 +701,104 @@ class TestV100Pipeline(CustomTestCase):
             set_local_relay(original, owner, batch, relayed)
             self.assertFalse(torch.count_nonzero(batch.spec_info.draft_probs))
             self.assertIsNotNone(batch.spec_info.parents)
+
+    def test_pp2_shm_hooks_delegate_fast_and_fallback_cleanly(self):
+        """PP2 SHM hooks bypass Gloo on fast paths and fall back cleanly otherwise."""
+        flags, wire_calls = [], []
+
+        class FakeShm:
+            tp_recv_exchange = None
+
+            def send_req_flag(self, has_payload):
+                flags.append(("send_req", has_payload))
+
+            def recv_req_flag(self):
+                return flags.pop(0)[1]
+
+            def can_fast_send_dfly_output(self, td):
+                return "logprobs" not in td
+
+            def send_dfly_output_fast(self, td, ready_event):
+                flags.append(("out_fast", td["next_token_ids"].tolist()))
+
+            def send_dfly_output_fallback(self):
+                flags.append(("out_fallback", None))
+
+            def recv_dfly_output(self):
+                kind, payload = flags.pop(0)
+                return {"fast": payload} if kind == "out_fast" else None
+
+            def send_proxy_fast(self, scheduler, td, ready_event):
+                if len(td) == 1:
+                    flags.append(("proxy_fast", td["hidden_states"]))
+                    return [object()]
+                flags.append(("proxy_fallback", None))
+                return None
+
+            def recv_proxy_fast(self, scheduler):
+                kind, payload = flags.pop(0)
+                return ({"hidden_states": payload}, "ev") if kind == "proxy_fast" else None
+
+        shm = FakeShm()
+        sched0 = SimpleNamespace(
+            _v100_pp_shm=shm,
+            _v100_pp_local_outputs=deque(),
+            _pp_verdict_send_work=["v"],
+            pp_group=SimpleNamespace(is_last_rank=False, is_first_rank=True),
+            spec_algorithm=SpeculativeAlgorithm.DFLY,
+            launch_event="launch",
+            send_proxy_work=[],
+            send_proxy_requires_forward_fence=False,
+        )
+        sched1 = SimpleNamespace(
+            _v100_pp_shm=shm,
+            _v100_pp_local_outputs=deque(),
+            pp_group=SimpleNamespace(is_last_rank=True, is_first_rank=False),
+            spec_algorithm=SpeculativeAlgorithm.DFLY,
+            pp_proxy_recv_event=None,
+        )
+        recv1 = SimpleNamespace(_v100_pp_shm=shm)
+
+        with get_context().override_server_args(model_path="dummy", pp_size=2, tp_size=4):
+            with get_parallel().override(pp_rank=0, attn_tp_rank=0, attn_cp_rank=0):
+                self.assertEqual(send_reqs(lambda *a: wire_calls.append("req"), sched0, []), ["v"])
+                self.assertEqual(sched0._pp_verdict_send_work, [])
+            with get_parallel().override(pp_rank=1, attn_tp_rank=0, attn_cp_rank=0):
+                self.assertEqual(pull_raw_reqs(lambda *a: ["wire"], recv1), [])
+            with get_parallel().override(pp_rank=0, attn_tp_rank=0, attn_cp_rank=0):
+                send_reqs(lambda _, r: wire_calls.append(("req", r)), sched0, ["new"])
+            with get_parallel().override(pp_rank=1, attn_tp_rank=0, attn_cp_rank=0):
+                self.assertEqual(pull_raw_reqs(lambda *a: ["wire"], recv1), ["wire"])
+            self.assertEqual(wire_calls, [("req", ["new"])])
+
+        # Output fast path vs logprob fallback
+        fast_td = {"next_token_ids": torch.tensor([1, 2])}
+        work = send_output_dict(lambda *a, **k: wire_calls.append("out"), sched1, fast_td, msg_type="output")
+        self.assertTrue(work)
+        self.assertEqual(receive_output(lambda _: ({}, None), sched0), ({"fast": [1, 2]}, None))
+        fb_td = {"next_token_ids": torch.tensor([3]), "logprobs": torch.tensor([-0.5])}
+        send_output_dict(lambda *a, **k: wire_calls.append("out_fb") or [object()], sched1, fb_td, msg_type="output")
+        self.assertEqual(receive_output(lambda _: ({"wire": 1}, "ev"), sched0), ({"wire": 1}, "ev"))
+        self.assertIn("out_fb", wire_calls)
+
+        # Proxy fast path vs 2-tensor fallback
+        h = torch.zeros((7, 16), dtype=torch.float16)
+        res_fast = SimpleNamespace(
+            pp_hidden_states_proxy_tensors=SimpleNamespace(tensors={"hidden_states": h}),
+            can_run_cuda_graph=True,
+        )
+        send_proxy(lambda *a: wire_calls.append("proxy_wire"), sched0, res_fast)
+        self.assertTrue(sched0.send_proxy_requires_forward_fence)
+        got_proxy = recv_proxy(lambda *a: "wire", sched1)
+        self.assertIs(got_proxy.tensors["hidden_states"], h)
+        self.assertEqual(sched1.pp_proxy_recv_event, "ev")
+        res_fb = SimpleNamespace(
+            pp_hidden_states_proxy_tensors=SimpleNamespace(tensors={"hidden_states": h, "residual": h}),
+            can_run_cuda_graph=False,
+        )
+        send_proxy(lambda *a: wire_calls.append("proxy_fb"), sched0, res_fb)
+        self.assertEqual(recv_proxy(lambda *a: "proxy_wire_recv", sched1), "proxy_wire_recv")
+        self.assertIn("proxy_fb", wire_calls)
 
 
 if __name__ == "__main__":
