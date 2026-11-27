@@ -857,6 +857,167 @@ def test_shared_prefill_scoring_rejects_unsafe_views(bad):
         mqa_logits_sm70(query, keys, scales, weights, lengths)
 
 
+@pytest.mark.parametrize("heads", [16, 32, 64])
+@pytest.mark.parametrize("q_dtype", [torch.float8_e4m3fn, torch.float16])
+@pytest.mark.parametrize("cache_page,key_stride", [(64, 4), (16, 4), (64, 1)])
+def test_fused_shared_paged_indexer_e4m3_parity_and_edge_cases(
+    heads, q_dtype, cache_page, key_stride
+):
+    """Fused E4M3 unpack + WMMA scorer must match FP64 across all finite E4M3 codes."""
+    if torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("Volta fused paged index scoring")
+    from sglang.kernels.ops.attention.dsa.sm70_fused_paged_indexer import (
+        fused_shared_paged_scores_sm70,
+        sm70_fused_paged_indexer_supported,
+    )
+    from sglang.kernels.ops.attention.dsa.sm70_indexer import shared_paged_scores_sm70
+
+    torch.manual_seed(1701)
+    table_page = 64
+    rows, width = 7, 321
+    n_tpages = (width * key_stride + table_page - 1) // table_page
+    n_cpages = n_tpages * (table_page // cache_page) + 2
+    cache = torch.zeros((n_cpages, cache_page * 132), dtype=torch.uint8, device="cuda")
+    finite = torch.cat(
+        (torch.arange(127, dtype=torch.uint8), torch.arange(128, 255, dtype=torch.uint8))
+    ).cuda()
+    total_key_bytes = n_cpages * cache_page * 128
+    cache[:, : cache_page * 128] = finite.repeat(
+        (total_key_bytes + len(finite) - 1) // len(finite)
+    )[:total_key_bytes].view(n_cpages, -1)
+    cache[:, cache_page * 128 :].view(torch.float32).copy_(
+        torch.rand((n_cpages, cache_page), device="cuda") * 0.25 + 0.01
+    )
+    table = torch.randperm(n_tpages, dtype=torch.int32, device="cuda")
+    if n_tpages > 2:
+        table[-1] = -1
+    q = (torch.randn((rows, heads, 128), device="cuda", dtype=torch.float16) * 0.5).to(
+        q_dtype
+    )
+    weights = torch.randn((rows, heads), device="cuda", dtype=torch.float32) * 0.2
+    lengths = torch.tensor(
+        [-1, 0, 1, 63, 64, 200, width + 5], dtype=torch.int32, device="cuda"
+    )
+    assert sm70_fused_paged_indexer_supported(
+        q,
+        cache,
+        weights,
+        lengths,
+        table,
+        cache_page,
+        table_page=table_page,
+        key_stride=key_stride,
+    )
+    actual = shared_paged_scores_sm70(
+        q,
+        cache,
+        weights,
+        lengths,
+        table,
+        width,
+        cache_page=cache_page,
+        table_page=table_page,
+        key_stride=key_stride,
+    )
+    direct = fused_shared_paged_scores_sm70(
+        q,
+        cache,
+        weights,
+        lengths,
+        table,
+        width,
+        cache_page=cache_page,
+        table_page=table_page,
+        key_stride=key_stride,
+    )
+    assert torch.equal(actual.view(torch.int32), direct.view(torch.int32))
+
+    # Build independent FP64 ground truth from paged E4M3 keys + scales.
+    pos = torch.arange(width, device="cuda", dtype=torch.int64)
+    tokens = pos * key_stride
+    t_pages = tokens // table_page
+    phys_pages = table[t_pages].long()
+    valid_page = phys_pages >= 0
+    slots = phys_pages.clamp_min(0) * table_page + (tokens % table_page)
+    c_pages = slots // cache_page
+    c_offs = slots % cache_page
+    k_u8 = cache[:, : cache_page * 128].view(n_cpages, cache_page, 128)[c_pages, c_offs]
+    k_fp64 = k_u8.contiguous().view(torch.float8_e4m3fn).double()
+    k_fp64 = torch.where(valid_page[:, None], k_fp64, torch.zeros_like(k_fp64))
+    sc_fp64 = cache[:, cache_page * 128 :].view(torch.float32)[c_pages, c_offs].double()
+    sc_fp64 = torch.where(valid_page, sc_fp64, torch.zeros_like(sc_fp64))
+    expected = (
+        torch.einsum("rhd,kd->rhk", q.double(), k_fp64).relu()
+        * weights.double()[:, :, None]
+    ).sum(1) * sc_fp64[None, :]
+    future = pos[None, :] >= lengths.long()[:, None]
+    expected.masked_fill_(future, -torch.inf)
+    assert torch.equal(torch.isneginf(actual), future)
+    torch.testing.assert_close(actual.double(), expected, rtol=2e-5, atol=5e-5)
+
+
+def test_fused_shared_paged_indexer_cuda_graph_replay():
+    """Fused paged indexer must capture cleanly and refresh dynamic lengths/pages/inputs."""
+    if torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("Volta fused paged index scoring")
+    from sglang.kernels.ops.attention.dsa.sm70_indexer import shared_paged_scores_sm70
+
+    torch.manual_seed(1702)
+    rows, heads, width, page = 7, 16, 521, 64
+    n_pages = (width * 4 + page - 1) // page + 2
+    cache = torch.zeros((n_pages, page * 132), dtype=torch.uint8, device="cuda")
+    cache[:, : page * 128] = torch.randint(
+        0, 126, (n_pages, page * 128), dtype=torch.uint8, device="cuda"
+    )
+    cache[:, page * 128 :].view(torch.float32).copy_(
+        torch.rand((n_pages, page), device="cuda") * 0.1 + 0.01
+    )
+    table = torch.randperm(n_pages, dtype=torch.int32, device="cuda")[: n_pages - 1].contiguous()
+    q = (torch.randn((rows, heads, 128), device="cuda", dtype=torch.float16) * 0.4).to(
+        torch.float8_e4m3fn
+    )
+    weights = torch.randn((rows, heads), device="cuda", dtype=torch.float32) * 0.2
+    lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+
+    def run():
+        return shared_paged_scores_sm70(
+            q,
+            cache,
+            weights,
+            lengths,
+            table,
+            width,
+            cache_page=page,
+            table_page=page,
+            key_stride=4,
+        )
+
+    for _ in range(3):
+        run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+
+    for pat in (
+        [-1, 0, 1, 63, 64, 65, width],
+        [width, 200, 128, 64, 63, 1, 0],
+        [0, 0, 0, 0, 0, 0, 0],
+        [width - 6 + i for i in range(rows)],
+    ):
+        q.copy_(
+            (torch.randn((rows, heads, 128), device="cuda", dtype=torch.float16) * 0.4).to(
+                torch.float8_e4m3fn
+            )
+        )
+        weights.mul_(-0.8)
+        table.copy_(table.flip(0))
+        lengths.copy_(torch.tensor(pat, dtype=torch.int32, device="cuda"))
+        graph.replay()
+        eager = run()
+        assert torch.equal(out.view(torch.int32), eager.view(torch.int32))
+
+
 if __name__ == "__main__":
     import sys
 

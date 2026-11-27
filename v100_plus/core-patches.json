@@ -1,5 +1,6 @@
 {
   "upstream_paths": {
+    "python/sglang/kernels/jit/csrc/attention/sm70_fused_paged_indexer.cuh": "Fused single-pass SM70 Volta WMMA paged E4M3 unpack and shared-key index scorer with register-cached key fragments and zero FP16 unpack buffer.",
     "python/sglang/kernels/jit/csrc/gemm/sm70_fp16_gemv_argmax.cuh": "Fused SM70 FP16 LM-head GEMV with shared-memory input cache, FP32 accumulation and two-stage grid argmax returning packed (max_bits, global_id) for DFly2 greedy drafting.",
     "python/sglang/kernels/jit/csrc/gemm/sm70_fp8_gemm.cuh": "Scoped cuBLAS FP32 accumulation with FP16 output for unpacked wide FP8 prefill projections. Restores the caller handle math mode; no process-global precision changes.",
     "python/sglang/kernels/jit/csrc/gemm/sm70_fp8_gemv.cuh": "SM70 packed-word FP8 GEMV and Volta HMMA (m8n32k16) small-row GEMM through eight verification rows with coalesced loads, block-scale reuse, FP16 reconstructed operands and vectorized FP32 split-K reduction.",
@@ -10,8 +11,9 @@
     "python/sglang/kernels/jit/csrc/speculative/sm70_dflash_chain_sample.cuh": "Fused SM70 multi-SM online-softmax target-only chain verification sampler and commit/wire-pack kernel.",
     "python/sglang/kernels/ops/attention/__init__.py": "Register lazy SM70 canonical attention, sparse indexer and fused K-pool decode operators.",
     "python/sglang/kernels/ops/attention/dsa/hy4_flash_indexpool.py": "Share one Hy4 request’s pooled keys across prefill and target verification on Volta Tensor Cores, preserving each row’s causal bound.",
+    "python/sglang/kernels/ops/attention/dsa/sm70_fused_paged_indexer.py": "JIT wrapper and support guard for SM70 fused single-pass paged E4M3 indexer scoring.",
     "python/sglang/kernels/ops/attention/dsa/sm70_hca.py": "Use the two-bank Tensor Core contraction for large ERNIE prefills and deep history, retaining the small-history scalar kernel.",
-    "python/sglang/kernels/ops/attention/dsa/sm70_indexer.py": "Unpack paged or pooled physical keys once for shared Volta query scoring.",
+    "python/sglang/kernels/ops/attention/dsa/sm70_indexer.py": "Dispatch small-row shared paged scoring to the fused SM70 E4M3 WMMA scorer and unpack paged or pooled physical keys once for large prefill blocks.",
     "python/sglang/kernels/ops/attention/dsa/sm70_indexer_score.py": "Volta Tensor Core index scores for 16, 32 or 64 heads with packed-request bounds and shared prefill keys.",
     "python/sglang/kernels/ops/attention/dsa/sm70_pool4_decode.py": "Volta K-pool/indexer decode with coarse live-history gathers. Only counted scratch prefixes are initialized; causal scoring masks all future rows.",
     "python/sglang/kernels/ops/attention/dsa/sm70_sparse_mla.py": "Ordered selected-key Volta contractions for Hy4 (including small verify blocks) and two-bank ERNIE attention with FP32 online softmax and a single sink.",

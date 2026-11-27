@@ -335,13 +335,42 @@ def shared_paged_scores_sm70(
     Each logical key lives at token (key index * key_stride) in the page table.
     Cache and table page sizes may differ when pooling groups of original tokens.
     """
-    from sglang.kernels.ops.attention.dsa.sm70_indexer_score import mqa_logits_sm70
-
     rows, heads, dim = q.shape
     lengths = lengths.reshape(rows).contiguous()
+    page = cache.shape[1] if cache_page is None else cache_page
+    resolved_table_page = page if table_page is None else table_page
+    if rows and width and rows <= 16:
+        from sglang.kernels.ops.attention.dsa.sm70_fused_paged_indexer import (
+            fused_shared_paged_scores_sm70,
+            sm70_fused_paged_indexer_supported,
+        )
+
+        if sm70_fused_paged_indexer_supported(
+            q,
+            cache,
+            weights,
+            lengths,
+            table,
+            page,
+            table_page=resolved_table_page,
+            key_stride=key_stride,
+        ):
+            return fused_shared_paged_scores_sm70(
+                q,
+                cache,
+                weights,
+                lengths,
+                table,
+                width,
+                cache_page=page,
+                table_page=resolved_table_page,
+                key_stride=key_stride,
+            )
+
+    from sglang.kernels.ops.attention.dsa.sm70_indexer_score import mqa_logits_sm70
+
     keys = torch.empty((width, dim), dtype=torch.float16, device=q.device)
     scales = torch.empty(width, dtype=torch.float32, device=q.device)
-    page = cache.shape[1] if cache_page is None else cache_page
     if rows and width:
         _unpack_shared_index_pages[(min(256, triton.cdiv(width, 16)),)](
             cache.view(torch.uint8),
@@ -355,7 +384,7 @@ def shared_paged_scores_sm70(
             triton.next_power_of_2(rows),
             page,
             16,
-            page if table_page is None else table_page,
+            resolved_table_page,
             key_stride,
         )
     return mqa_logits_sm70(q, keys, scales, weights.reshape(rows, heads), lengths)
