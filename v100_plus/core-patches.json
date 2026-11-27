@@ -1,7 +1,7 @@
 {
   "upstream_paths": {
     "python/sglang/kernels/jit/csrc/gemm/sm70_fp8_gemm.cuh": "Scoped cuBLAS FP32 accumulation with FP16 output for unpacked wide FP8 prefill projections. Restores the caller handle math mode; no process-global precision changes.",
-    "python/sglang/kernels/jit/csrc/gemm/sm70_fp8_gemv.cuh": "SM70 packed-word FP8 GEMV through eight verification rows with scale reuse, FP16 reconstructed operands and FP32 partial sums. Five-to-eight-row group32 projections use FP32 FMA; earlier <=4-row arithmetic is preserved.",
+    "python/sglang/kernels/jit/csrc/gemm/sm70_fp8_gemv.cuh": "SM70 packed-word FP8 GEMV and Volta HMMA (m8n32k16) small-row GEMM through eight verification rows with coalesced loads, block-scale reuse, FP16 reconstructed operands and vectorized FP32 split-K reduction.",
     "python/sglang/kernels/jit/csrc/layernorm/sm70_mhc_prepare.cuh": "Fuse FP16 residual cast and owned-shard squared mean for bulk mHC, preserving contiguous Torch FP32 reduction order and full-shape projection.",
     "python/sglang/kernels/jit/include/sgl_kernel/activation.cuh": "Build the supported SM70 activation implementation with the pinned CUDA toolkit.",
     "python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh": "Use the scan interface of the pinned FlashInfer headers for the Volta AOT build.",
@@ -22,7 +22,7 @@
     "python/sglang/kernels/ops/gemm/__init__.py": "Register Volta packed-FP8 and encoded-NVFP4 GEMV and small-row routed MMA implementations.",
     "python/sglang/kernels/ops/gemm/bf16_fp32.py": "Use the native FP16-input, FP32-output GEMM for HCA compression.",
     "python/sglang/kernels/ops/gemm/sm70_fp8_gemm.py": "Volta packed E4M3 prefill GEMM: transient projection-sized FP16 unpacking, native FP16 Tensor Cores with FP32 accumulation/output before final FP16 rounding; no resident FP16 weight expansion.",
-    "python/sglang/kernels/ops/gemm/sm70_fp8_gemv.py": "Volta packed E4M3 small-row GEMV through eight verification rows, group32/group128 scales, FP16 reconstructed operands/output and FP32 split-K reductions; caller-owned capacity-bounded scratch and padded logical widths.",
+    "python/sglang/kernels/ops/gemm/sm70_fp8_gemv.py": "Volta packed E4M3 small-row GEMV/WMMA through eight verification rows, group32/group128 scales, FP16 reconstructed operands/output and FP32 split-K reductions; caller-owned capacity-bounded scratch and padded logical widths.",
     "python/sglang/kernels/ops/gemm/sm70_nvfp4_gemv.py": "FP32-accumulating NVFP4 GEMV over native SM70 Marlin packed weights/scales, with device-counted masked routing and caller-selected inactive-output preservation/clearing.",
     "python/sglang/kernels/ops/gemm/sm70_nvfp4_routed.py": "Volta MMA small-row routed NVFP4 GEMM with encoded Marlin scales and K-major decoded weights; narrow long-K projections use eight FP32 partitions and capacity-bounded invocation-owned scratch, applying router/global scaling before the single FP16 output store.",
     "python/sglang/kernels/ops/kvcache/mla_buffer.py": "Zero-RoPE MLA writes must honor DCP owner selection, local row collapse and reserved padding slots, matching the existing RoPE writer.",

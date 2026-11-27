@@ -23,6 +23,17 @@ def _vector_module(rows, group):
     )
 
 
+@cache_once
+def _wmma_module(rows, group):
+    args = make_cpp_args(rows, group)
+    return load_jit(
+        "sm70_fp8_wmma_gemv",
+        *args,
+        cuda_files=["gemm/sm70_fp8_gemv.cuh"],
+        cuda_wrappers=[("run", f"sm70_fp8_wmma_run<{args}>")],
+    )
+
+
 @triton.jit
 def _fp8_partial(
     X,
@@ -128,6 +139,9 @@ def sm70_fp8_gemv(x, weight, scales, output, partials):
     ):
         raise ValueError("SM70 FP8 GEMV requires contiguous colocated tensors")
     macro = 256 if pn % 256 == 0 else 128
+    if rows >= 2:
+        _wmma_module(rows, group).run(x, weight, scales, partials, output)
+        return output
     if pk <= 256:
         # A short projection fits in one full-K tile. Round directly to the
         # output, avoiding a partial-buffer round trip and finishing launch.
@@ -150,7 +164,9 @@ def sm70_fp8_gemv(x, weight, scales, output, partials):
             enable_fp_fusion=False,
         )
         return output
-    if (
+    if group == 128 and k >= 1024:
+        _vector_module(rows, group).run(x, weight, scales, partials, output)
+    elif (
         group == 32
         and k >= 1024
         and ((rows == 4 and n >= 2048) or (5 <= rows <= 8 and n >= 512))
