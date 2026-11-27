@@ -857,6 +857,25 @@ class TestV100Pipeline(CustomTestCase):
             mod = importlib.import_module(mod_name)
             self.assertTrue(hasattr(getattr(mod, cls_name), meth_name), target)
 
+    def test_dflash_prepare_length_buffer_cache_normalizes_unindexed_cuda_device(self):
+        """Passing device='cuda' must reuse the same 32-element buffer without exponential growth."""
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        first_gpu_ptr = None
+        first_cpu_ptr = None
+        for _ in range(30):
+            info = DFlashDraftInputV2.create_idle_input(torch.device(device))
+            info._ensure_prepare_length_buffers(1, device)
+            self.assertEqual(info._prepare_cur_kv_lens_gpu_buf.numel(), 32)
+            self.assertEqual(info._prepare_cur_kv_lens_cpu_buf.numel(), 32)
+            if first_gpu_ptr is None:
+                first_gpu_ptr = info._prepare_cur_kv_lens_gpu_buf.data_ptr()
+                first_cpu_ptr = info._prepare_cur_kv_lens_cpu_buf.data_ptr()
+            else:
+                self.assertEqual(info._prepare_cur_kv_lens_gpu_buf.data_ptr(), first_gpu_ptr)
+                self.assertEqual(info._prepare_cur_kv_lens_cpu_buf.data_ptr(), first_cpu_ptr)
+
 
 if __name__ == "__main__":
     unittest.main()

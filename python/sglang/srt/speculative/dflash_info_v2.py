@@ -70,7 +70,10 @@ class DFlashDraftInputV2(SpecInput):
     def _ensure_prepare_length_buffers(
         self, bs: int, device: torch.device | str
     ) -> None:
-        dev_key = str(device)
+        target_device = torch.device(device)
+        if target_device.type == "cuda" and target_device.index is None:
+            target_device = torch.device("cuda", torch.cuda.current_device())
+        dev_key = str(target_device)
         cached = _PREPARE_LENGTH_BUFFER_CACHE.get(dev_key)
         if cached is not None and self._prepare_batch_seq_lens_cpu_buf is None:
             self._prepare_batch_seq_lens_cpu_buf = cached["batch_cpu"]
@@ -79,16 +82,18 @@ class DFlashDraftInputV2(SpecInput):
             self._prepare_cur_kv_lens_gpu_buf = cached["cur_gpu"]
             self._prepare_nxt_kv_lens_gpu_buf = cached["nxt_gpu"]
 
-        pin_memory = is_pin_memory_available(device)
+        pin_memory = is_pin_memory_available(target_device)
 
         def needs_cpu_alloc(buf: Optional[torch.Tensor]) -> bool:
             return buf is None or buf.numel() < bs
 
         def needs_gpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs or str(buf.device) != dev_key
+            return buf is None or buf.numel() < bs or buf.device != target_device
 
         def grown_capacity(buf: Optional[torch.Tensor]) -> int:
-            current = 0 if buf is None else int(buf.numel())
+            if buf is None or (buf.device.type != "cpu" and buf.device != target_device):
+                return max(bs, 32)
+            current = int(buf.numel())
             return max(bs, 32, current * 2 if current > 0 else 0)
 
         # The three CPU scratch buffers grow together; capacity is the only
@@ -110,10 +115,10 @@ class DFlashDraftInputV2(SpecInput):
         if needs_gpu_alloc(self._prepare_cur_kv_lens_gpu_buf):
             capacity = grown_capacity(self._prepare_cur_kv_lens_gpu_buf)
             self._prepare_cur_kv_lens_gpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device=device
+                (capacity,), dtype=torch.int32, device=target_device
             )
             self._prepare_nxt_kv_lens_gpu_buf = torch.empty(
-                (capacity,), dtype=torch.int32, device=device
+                (capacity,), dtype=torch.int32, device=target_device
             )
             allocated = True
 
