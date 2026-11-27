@@ -206,6 +206,8 @@ class _RowLayout:
         self.single_request_verify = (
             mode.is_target_verify() and forward_batch.batch_size == 1
         )
+        self.window_indices_cache: dict = {}
+        self.verify_pool_plan_cache: dict = {}
 
     @property
     def max_tokens(self) -> int:
@@ -238,7 +240,15 @@ def _row_layout(forward_batch: ForwardBatch, metadata, num_rows: int) -> _RowLay
     cache = getattr(forward_batch, "hy4f_layouts", None)
     if cache is None:
         return _RowLayout(forward_batch, metadata, num_rows)
-    key = (id(metadata), num_rows)
+    # get_indexer_metadata allocates a fresh wrapper per layer over the shared
+    # forward_metadata, so key by the underlying attn_metadata identity.
+    attn_md = getattr(metadata, "attn_metadata", None)
+    key = (
+        id(metadata) if attn_md is None else id(attn_md),
+        id(getattr(metadata, "indexer_page_table", None)),
+        getattr(metadata, "topk_transform_method", None),
+        num_rows,
+    )
     layout = cache.get(key)
     if layout is None:
         layout = cache[key] = _RowLayout(forward_batch, metadata, num_rows)
@@ -269,6 +279,10 @@ class FlashWindowIndexer(nn.Module):
         metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
         layout = _row_layout(forward_batch, metadata, num_rows)
         pool = get_token_to_kv_pool()
+        cache_key = (self.window, self.index_topk, id(pool))
+        cached = layout.window_indices_cache.get(cache_key)
+        if cached is not None:
+            return cached
         ragged_offsets = _ragged_offsets(layout)
         if isinstance(pool, SWAKVPool) and ragged_offsets is not None:
             raise RuntimeError("Hy4 hybrid SWA requires paged top-k indices")
@@ -282,6 +296,7 @@ class FlashWindowIndexer(nn.Module):
         )
         if isinstance(pool, SWAKVPool):
             indices = pool.translate_loc_from_full_to_swa(indices).to(torch.int32)
+        layout.window_indices_cache[cache_key] = indices
         return indices
 
 
@@ -502,25 +517,30 @@ class FlashIndexPool(nn.Module):
         self._pool_groups(member_slots, first_positions, member_slots[:, 0])
 
     def _verify_pool_groups(self, forward_batch, layout: "_RowLayout", rows: int):
-        ratio = self.ratio
-        bs = forward_batch.batch_size
-        width = rows // bs
-        device = layout.positions.device
-        starts = forward_batch.seq_lens[:bs].to(torch.int64)
-        groups = starts[:, None] // ratio + torch.arange(
-            width // ratio + 1, device=device
-        )
-        live = (groups + 1) * ratio <= starts[:, None] + width
-        members = groups[..., None] * ratio + torch.arange(ratio, device=device)
-        first_rows = torch.arange(bs, device=device) * width
-        live &= (forward_batch.out_cache_loc[first_rows] != 0)[:, None]
-        member_slots = layout.slots(members, first_rows[:, None]).view(-1, ratio)
-        # Slot 0 is the pool's padding slot: no request reads it.
-        write_slots = torch.where(live.view(-1), member_slots[:, 0], 0)
-        first_positions = members[..., 0].reshape(-1)
-        if self.rope_store is not None:
-            first_positions = self.rope_store.buffer[member_slots[:, 0]]
-        self._pool_groups(member_slots, first_positions, write_slots)
+        plan_key = (rows, self.ratio, id(self.rope_store))
+        plan = layout.verify_pool_plan_cache.get(plan_key)
+        if plan is None:
+            ratio = self.ratio
+            bs = forward_batch.batch_size
+            width = rows // bs
+            device = layout.positions.device
+            starts = forward_batch.seq_lens[:bs].to(torch.int64)
+            groups = starts[:, None] // ratio + torch.arange(
+                width // ratio + 1, device=device
+            )
+            live = (groups + 1) * ratio <= starts[:, None] + width
+            members = groups[..., None] * ratio + torch.arange(ratio, device=device)
+            first_rows = torch.arange(bs, device=device) * width
+            live &= (forward_batch.out_cache_loc[first_rows] != 0)[:, None]
+            member_slots = layout.slots(members, first_rows[:, None]).view(-1, ratio)
+            # Slot 0 is the pool's padding slot: no request reads it.
+            write_slots = torch.where(live.view(-1), member_slots[:, 0], 0)
+            first_positions = members[..., 0].reshape(-1)
+            if self.rope_store is not None:
+                first_positions = self.rope_store.buffer[member_slots[:, 0]]
+            plan = (member_slots, first_positions, write_slots)
+            layout.verify_pool_plan_cache[plan_key] = plan
+        self._pool_groups(*plan)
 
     def _capture_dfly_topk(self, indices, forward_batch):
         mode = forward_batch.forward_mode

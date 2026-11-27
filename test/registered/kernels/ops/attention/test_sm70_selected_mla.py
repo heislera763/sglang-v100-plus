@@ -99,3 +99,50 @@ def test_hca_two_banks_share_softmax(rows, heads):
         torch.testing.assert_close(
             actual[row].double(), probs[:, :-1] @ keys, rtol=0.002, atol=0.002
         )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
+    reason="Volta Tensor Core ordered-window attention",
+)
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("rows", [1, 4, 7, 23])
+@pytest.mark.parametrize("start_len", [0, 5, 510, 1000])
+def test_ordered_window_small_verify_and_boundaries(heads, rows, start_len):
+    from sglang.kernels.ops.attention.dsa.sm70_sparse_mla import sparse_mla_sm70
+
+    device = "cuda"
+    rng = torch.Generator(device=device).manual_seed(531 + heads + rows + start_len)
+    width, dim = 512, 576
+    kv = torch.randn(2048, dim, device=device, generator=rng, dtype=torch.float16)
+    q = torch.randn(rows, heads, dim, device=device, generator=rng, dtype=torch.float16)
+    sink = torch.randn(heads, device=device, generator=rng)
+    # Build a causal left-packed sliding window matching FlashWindowIndexer.
+    perm = torch.randperm(len(kv), device=device, generator=rng, dtype=torch.int32)
+    ids = torch.full((rows, width), -1, device=device, dtype=torch.int32)
+    if start_len == 0:
+        # Padded/idle verify block: all rows length 0, all ids -1.
+        lengths = torch.zeros((rows,), device=device, dtype=torch.int32)
+    else:
+        lengths = torch.arange(
+            start_len, start_len + rows, device=device, dtype=torch.int32
+        )
+        for r in range(rows):
+            pos = int(lengths[r].item()) - 1
+            first = max(pos - width + 1, 0)
+            count = pos - first + 1
+            ids[r, :count] = perm[first : pos + 1]
+    scale = 0.0625
+    actual = sparse_mla_sm70(
+        q, kv, ids, lengths, sink, scale, split=False, ordered_window=True
+    )
+    if start_len == 0:
+        assert torch.equal(actual, torch.zeros_like(actual))
+        return
+    for r in range(rows):
+        selected = ids[r, : min(int(lengths[r].item()), width)]
+        keys = kv[selected[(selected >= 0) & (selected < len(kv))].long()].double()
+        scores = q[r].double() @ keys.T * scale
+        probs = torch.cat((scores, sink[:, None].double()), dim=1).softmax(1)
+        ref = probs[:, :-1] @ keys[:, :512]
+        torch.testing.assert_close(actual[r].double(), ref, rtol=0.002, atol=0.002)

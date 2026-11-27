@@ -302,7 +302,10 @@ def _sink_softmax(
     col = tl.arange(0, BLOCK)
     slot = tl.load(indices + row * WIDTH + col, col < WIDTH, -1)
     if WINDOW:
-        last = tl.minimum(tl.load(lengths + row * GROUP), WINDOW) + head // HEADS
+        last = (
+            tl.minimum(tl.maximum(tl.load(lengths + row * GROUP), 0), WINDOW)
+            + head // HEADS
+        )
         live = (col >= last - WINDOW) & (col < last)
         base = (row * (GROUP * HEADS) + head) * WIDTH
     else:
@@ -324,9 +327,10 @@ def _prefill(q, kv, indices, lengths, sink, scale, output, ordered_window=False)
     # Sequential queries in an ordered window can share one key bank.
     rows, heads, dim = q.shape
     width = indices.shape[1]
-    group_size = _WINDOW_QUERIES if ordered_window else 1
+    use_window = ordered_window and rows > 1
+    group_size = min(_WINDOW_QUERIES, rows) if use_window else 1
     bank_width = (
-        triton.cdiv(width + group_size - 1, 16) * 16 if ordered_window else width
+        triton.cdiv(width + group_size - 1, 16) * 16 if use_window else width
     )
     chunk_groups = min(
         128, max(1, (128 << 20) // (bank_width * dim * q.element_size()))
@@ -338,7 +342,7 @@ def _prefill(q, kv, indices, lengths, sink, scale, output, ordered_window=False)
         end = start + groups * group_size
         counts = lengths[start:end]
         ids = indices[start:end]
-        if ordered_window:
+        if use_window:
             union = ids.new_empty((groups, bank_width))
             _window_union_ids[(groups,)](
                 ids,
@@ -365,7 +369,7 @@ def _prefill(q, kv, indices, lengths, sink, scale, output, ordered_window=False)
             HEADS=heads,
             WIDTH=bank_width,
             BLOCK=triton.next_power_of_2(bank_width),
-            WINDOW=width if ordered_window else 0,
+            WINDOW=width if use_window else 0,
             GROUP=group_size,
             scale=scale,
         )
@@ -378,7 +382,14 @@ def _prefill(q, kv, indices, lengths, sink, scale, output, ordered_window=False)
     tail = num_groups * group_size
     if tail < rows:
         _prefill(
-            q[tail:], kv, indices[tail:], lengths[tail:], sink, scale, output[tail:]
+            q[tail:],
+            kv,
+            indices[tail:],
+            lengths[tail:],
+            sink,
+            scale,
+            output[tail:],
+            ordered_window=ordered_window,
         )
     return output
 

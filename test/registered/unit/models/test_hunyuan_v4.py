@@ -161,3 +161,58 @@ def test_flash_pipeline_carries_all_ihc_streams(monkeypatch):
     result = run(stage(2, 4), tokens, tokens, batch, pp_proxy_tensors=proxy)
     assert counts == [0, 1, 2, 3]
     assert torch.equal(result, reference)
+
+
+def test_hy4_flash_row_layout_and_window_indexer_cache(monkeypatch):
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models import hunyuan_v4_flash as flash
+
+    attn_md = SimpleNamespace(
+        dsa_seqlens_expanded=torch.tensor([10, 11, 12], dtype=torch.int32),
+        real_page_table=torch.zeros((3, 2), dtype=torch.int32),
+    )
+
+    def make_wrapper():
+        return SimpleNamespace(
+            attn_metadata=attn_md,
+            indexer_page_table=None,
+            topk_transform_method=TopkTransformMethod.PAGED,
+            get_seqlens_expanded=lambda: attn_md.dsa_seqlens_expanded,
+            get_page_table_64=lambda: attn_md.real_page_table,
+        )
+
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        seq_lens=torch.tensor([9], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([9], dtype=torch.int32),
+        batch_size=1,
+        hy4f_layouts={},
+    )
+    layout_a = flash._row_layout(batch, make_wrapper(), 3)
+    layout_b = flash._row_layout(batch, make_wrapper(), 3)
+    assert layout_a is layout_b
+
+    calls = []
+
+    def fake_window_indices(pos, pages, r2b, ragged, window, topk):
+        calls.append((window, topk))
+        return torch.arange(pos.shape[0] * topk, dtype=torch.int32).view(
+            pos.shape[0], topk
+        )
+
+    monkeypatch.setattr(flash.indexpool_kernels, "window_indices", fake_window_indices)
+    monkeypatch.setattr(
+        flash,
+        "get_attn_backend",
+        lambda: SimpleNamespace(get_indexer_metadata=lambda _lid, _fb: make_wrapper()),
+    )
+    monkeypatch.setattr(flash, "get_token_to_kv_pool", lambda: object())
+
+    indexer0 = flash.FlashWindowIndexer(512, 512)
+    indexer1 = flash.FlashWindowIndexer(512, 512)
+    q_lora = torch.zeros((3, 8))
+    out0 = indexer0(None, q_lora, None, batch, layer_id=0)
+    out1 = indexer1(None, q_lora, None, batch, layer_id=1)
+    assert len(calls) == 1
+    assert out0 is out1

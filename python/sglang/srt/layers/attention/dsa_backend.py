@@ -3045,6 +3045,28 @@ class DeepseekSparseAttnBackend(
             ):
                 if q_all is None:
                     q_all = torch.cat((q_nope, q_rope), dim=-1)
+                ordered_window = (
+                    (
+                        (
+                            phase == "prefill"
+                            and forward_batch.forward_mode == ForwardMode.EXTEND
+                        )
+                        or forward_batch.forward_mode.is_target_verify()
+                    )
+                    and forward_batch.batch_size == 1
+                    and not is_cp_active(forward_batch)
+                    and (
+                        getattr(layer, "dsa_ordered_window", -1)
+                        == page_table_1.shape[1]
+                        or (
+                            phase == "prefill"
+                            and forward_batch.seq_lens_cpu is not None
+                            and 0
+                            < int(forward_batch.seq_lens_cpu[0])
+                            <= getattr(layer, "dsa_dense_prefix_limit", 0)
+                        )
+                    )
+                )
                 return self._forward_sm70_sink(
                     q_all=q_all,
                     kv_cache=kv_cache,
@@ -3053,22 +3075,7 @@ class DeepseekSparseAttnBackend(
                     topk_length=metadata.dsa_cache_seqlens_int32,
                     attn_sink=attn_sink,
                     split=phase == "decode",
-                    ordered_window=(
-                        phase == "prefill"
-                        and forward_batch.forward_mode == ForwardMode.EXTEND
-                        and forward_batch.batch_size == 1
-                        and not is_cp_active(forward_batch)
-                        and (
-                            getattr(layer, "dsa_ordered_window", -1)
-                            == page_table_1.shape[1]
-                            or (
-                                forward_batch.seq_lens_cpu is not None
-                                and 0
-                                < int(forward_batch.seq_lens_cpu[0])
-                                <= getattr(layer, "dsa_dense_prefix_limit", 0)
-                            )
-                        )
-                    ),
+                    ordered_window=ordered_window,
                 )
             if attn_sink is not None and self.device_capability == (7, 0):
                 if phase == "decode":
@@ -4374,6 +4381,8 @@ class DeepseekSparseAttnBackend(
         if lengths is None or lengths.shape != (rows,):
             lengths = page_table_1.new_full((rows,), width)
             ordered_window = False
+        if ordered_window:
+            split = False
         return sparse_mla_sm70(
             q_all,
             kv_cache,
