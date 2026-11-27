@@ -2,6 +2,7 @@
   "upstream_paths": {
     "python/sglang/kernels/jit/csrc/gemm/sm70_fp8_gemm.cuh": "Scoped cuBLAS FP32 accumulation with FP16 output for unpacked wide FP8 prefill projections. Restores the caller handle math mode; no process-global precision changes.",
     "python/sglang/kernels/jit/csrc/gemm/sm70_fp8_gemv.cuh": "SM70 packed-word FP8 GEMV and Volta HMMA (m8n32k16) small-row GEMM through eight verification rows with coalesced loads, block-scale reuse, FP16 reconstructed operands and vectorized FP32 split-K reduction.",
+    "python/sglang/kernels/jit/csrc/gemm/sm70_fp8_moe_wmma.cuh": "Grouped small-M (1..8 rows) Volta HMMA (m8n32k16) block-128 FP8 routed MoE with parallel bitonic route grouping, coalesced expert weight reuse, fused SwiGLU/clamp and FP32 router-weighted combine.",
     "python/sglang/kernels/jit/csrc/layernorm/sm70_mhc_prepare.cuh": "Fuse FP16 residual cast and owned-shard squared mean for bulk mHC, preserving contiguous Torch FP32 reduction order and full-shape projection.",
     "python/sglang/kernels/jit/include/sgl_kernel/activation.cuh": "Build the supported SM70 activation implementation with the pinned CUDA toolkit.",
     "python/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh": "Use the scan interface of the pinned FlashInfer headers for the Volta AOT build.",

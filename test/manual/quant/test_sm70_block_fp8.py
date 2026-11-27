@@ -107,10 +107,8 @@ class TestSM70BlockFP8(CustomTestCase):
 
         torch.manual_seed(31)
         pool, length, rows, heads = 96, 64, 3, 3
-        keys = torch.randn(pool, 1, 256, device="cuda", dtype=torch.float16).to(
-            torch.float8_e5m2
-        )
-        values = torch.randn_like(keys, dtype=torch.float16).to(torch.float8_e5m2)
+        keys = torch.randn(pool, 1, 256, device="cuda", dtype=torch.float16)
+        values = torch.randn_like(keys)
         table = torch.randperm(pool, device="cuda")[:length].to(torch.int32)[None]
         queries = torch.randn(rows, heads, 256, device="cuda", dtype=torch.float16)
         selected = torch.arange(length, device="cuda", dtype=torch.int32)[None].repeat(
@@ -173,10 +171,8 @@ class TestSM70BlockFP8(CustomTestCase):
 
         torch.manual_seed(83)
         rows, length, topk, pool = 129, 257, 64, 321
-        keys = torch.randn(pool, 1, 256, device="cuda", dtype=torch.float16).to(
-            torch.float8_e5m2
-        )
-        values = torch.randn_like(keys, dtype=torch.float16).to(torch.float8_e5m2)
+        keys = torch.randn(pool, 1, 256, device="cuda", dtype=torch.float16)
+        values = torch.randn_like(keys)
         table = torch.stack(
             [torch.randperm(pool, device="cuda")[:length] for _ in range(2)]
         ).int()
@@ -654,6 +650,142 @@ class TestSM70BlockFP8(CustomTestCase):
                                 torch.testing.assert_close(
                                     graphed, expected.half(), rtol=0.005, atol=0.003
                                 )
+
+    def test_routed_experts_wmma_small_verify_and_graph_replay(self):
+        from sglang_v100_plus.fp8 import apply_fp8_moe, prepare_fp8_moe
+
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+        from sglang.srt.layers.moe.utils import initialize_moe_config
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+        from sglang.srt.runtime_context import get_context
+
+        with get_context().override_server_args(
+            model_path="dummy",
+            moe_runner_backend="marlin",
+            disable_overlap_schedule=True,
+            max_running_requests=1,
+        ):
+            initialize_moe_config()
+            torch.manual_seed(91)
+            for h, inter, topk, clamp, scale, row_list in (
+                (1536, 768, 16, 10.0, 3.998, (3, 7, 8)),
+                (2560, 640, 10, None, None, (7,)),
+            ):
+                e = 8
+                layer = torch.nn.Module()
+                layer.params_dtype = torch.float16
+                reference = {}
+                for prefix, n, k in (("w13", 2 * inter, h), ("w2", h, inter)):
+                    codes = torch.randint(
+                        254, (e, n, k), device="cuda", dtype=torch.int32
+                    )
+                    codes = (codes + (codes >= 127)).to(torch.uint8)
+                    weight = codes.view(torch.float8_e4m3fn)
+                    scales = (
+                        torch.rand(e, n // 128, k // 128, device="cuda") * 0.001
+                        + 0.0005
+                    )
+                    expanded = (
+                        scales.half()
+                        .repeat_interleave(128, 1)
+                        .repeat_interleave(128, 2)
+                    )
+                    reference[prefix] = (weight.float() * expanded.float()).half()
+                    layer.register_parameter(
+                        prefix + "_weight",
+                        torch.nn.Parameter(weight, requires_grad=False),
+                    )
+                    layer.register_parameter(
+                        prefix + "_weight_scale_inv",
+                        torch.nn.Parameter(scales, requires_grad=False),
+                    )
+                method = Fp8MoEMethod(
+                    Fp8Config(
+                        is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+                    )
+                )
+                prepare_fp8_moe(None, method, layer)
+                wmma_method = SimpleNamespace(
+                    moe_runner_config=SimpleNamespace(
+                        is_gated=True,
+                        activation="silu",
+                        apply_router_weight_on_input=False,
+                        no_combine=False,
+                        routed_scaling_factor=scale,
+                        gemm1_alpha=None,
+                        gemm1_clamp_limit=None,
+                        swiglu_limit=clamp,
+                    )
+                )
+                for rows in row_list:
+                    with self.subTest(h=h, inter=inter, topk=topk, rows=rows):
+                        x = (
+                            torch.randn(rows, h, device="cuda", dtype=torch.float16)
+                            * 0.1
+                        )
+                        ids = torch.full(
+                            (rows, topk), -1, device="cuda", dtype=torch.int32
+                        )
+                        for r in range(rows):
+                            active = min(e, topk // 2)
+                            ids[r, :active] = (
+                                torch.arange(active, device="cuda", dtype=torch.int32)
+                                + r
+                            ) % e
+                        ids[0].fill_(-1)
+                        weights = torch.rand(
+                            rows, topk, device="cuda", dtype=torch.float32
+                        )
+                        expected = torch.zeros_like(x, dtype=torch.float32)
+                        for r in range(rows):
+                            for k_idx in range(topk):
+                                ei = int(ids[r, k_idx])
+                                if ei < 0:
+                                    continue
+                                gu = F.linear(x[r : r + 1], reference["w13"][ei])
+                                g, u = gu.float().chunk(2, dim=-1)
+                                if clamp is not None:
+                                    g = g.clamp(max=clamp)
+                                    u = u.clamp(-clamp, clamp)
+                                    act = (F.silu(g).half().float() * u).half()
+                                else:
+                                    act = (F.silu(g) * u).half()
+                                dn = F.linear(act, reference["w2"][ei])
+                                expected[r] += (
+                                    (dn.float() * weights[r, k_idx]).half()[0].float()
+                                )
+                        if scale is not None:
+                            expected = expected * scale
+                        expected_h = expected.half()
+
+                        dispatch = StandardDispatchOutput(
+                            x, None, StandardTopKOutput(weights, ids, None)
+                        )
+                        actual = apply_fp8_moe(
+                            None, wmma_method, layer, dispatch
+                        ).hidden_states
+                        torch.testing.assert_close(
+                            actual, expected_h, rtol=0.005, atol=0.003
+                        )
+                        self.assertEqual(int(torch.count_nonzero(actual[0])), 0)
+
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            graphed = apply_fp8_moe(
+                                None, wmma_method, layer, dispatch
+                            ).hidden_states
+                        saved = ids.clone()
+                        ids.fill_(-1)
+                        graph.replay()
+                        self.assertEqual(int(torch.count_nonzero(graphed)), 0)
+                        ids.copy_(saved)
+                        graph.replay()
+                        torch.testing.assert_close(
+                            graphed, expected_h, rtol=0.005, atol=0.003
+                        )
 
 
 if __name__ == "__main__":
