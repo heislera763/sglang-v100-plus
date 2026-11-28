@@ -11,7 +11,10 @@ import atexit
 import ctypes
 import logging
 import os
+import pickle
+import struct
 import time
+from array import array
 from multiprocessing import shared_memory
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
@@ -29,10 +32,21 @@ _VAL_MASK = (1 << _VAL_BITS) - 1
 _MAX_TP = 8
 _MAX_DFLY_WIDTH = 16
 
+# Request payload transport modes encoded in Channel 1 header value low 2 bits.
+_REQ_MODE_EMPTY = 0
+_REQ_MODE_FALLBACK = 1
+_REQ_MODE_SHM = 2
+# 16 MiB SHM payload slab holds up to ~2M int64 token IDs per request; larger
+# payloads seamlessly fall back to stock Gloo TCP.
+_REQ_PAYLOAD_BYTES = 16 * 1024 * 1024
+_TP_PAYLOAD_FALLBACK = (1 << 39) - 1
+_PAYLOAD_HDR = struct.Struct("<II")
+
 # Layout offsets in int64 words for the unified PP2 SHM segment:
 # [0 .. 8)          : PP0->PP1 req link (4 slots x 2: hdr, ack)
 # [8 .. 124)        : PP1->PP0 DFLY output link (4 slots x 29: hdr, payload[20], ack[8])
 # [124 .. 252)      : PP0->PP1 proxy link (8 pairs x 4 slots x 4: meta0, meta1, hdr, ack)
+# [252]             : PP0->PP1 req_payload_shm unpack ack (independent of Channel 1 ring wraps)
 _REQ_BASE = 0
 _REQ_SLOT_STRIDE = 2
 _OUT_BASE = _REQ_BASE + _RING * _REQ_SLOT_STRIDE  # 8
@@ -41,7 +55,8 @@ _OUT_SLOT_STRIDE = 1 + _OUT_PAYLOAD_LEN + _MAX_TP  # 29
 _PROXY_BASE = _OUT_BASE + _RING * _OUT_SLOT_STRIDE  # 124
 _PROXY_SLOT_STRIDE = 4
 _PROXY_PAIR_STRIDE = _RING * _PROXY_SLOT_STRIDE  # 16
-_TOTAL_WORDS = _PROXY_BASE + _MAX_TP * _PROXY_PAIR_STRIDE  # 252
+_REQ_PAYLOAD_ACK_IDX = _PROXY_BASE + _MAX_TP * _PROXY_PAIR_STRIDE  # 252
+_TOTAL_WORDS = _REQ_PAYLOAD_ACK_IDX + 1  # 253
 
 _DTYPE_TO_CODE = {
     torch.float16: 1,
@@ -78,6 +93,108 @@ _NOOP_P2P_WORK = _NoopP2PWork()
 def make_shm_sent_work() -> List[_NoopP2PWork]:
     # _pp_commit_comm_work calls work.clear() in place, so return a fresh list.
     return [_NOOP_P2P_WORK]
+
+
+def _pack_reqs_to_buf(reqs: List[Any], buf: memoryview) -> Optional[int]:
+    """Serialize ``reqs`` into ``buf``, detaching ``array`` ``input_ids`` as raw bytes.
+
+    Restores every detached ``input_ids`` attribute before returning. Returns the
+    total byte length written, or ``None`` if the payload exceeds ``len(buf)``.
+    """
+    from sglang.srt.managers.io_struct import (
+        BatchTokenizedEmbeddingReqInput,
+        BatchTokenizedGenerateReqInput,
+        TokenizedEmbeddingReqInput,
+        TokenizedGenerateReqInput,
+    )
+
+    detached: List[Tuple[Any, int, int, array]] = []
+    for req_idx, req in enumerate(reqs):
+        if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+            if isinstance(req.input_ids, array):
+                detached.append((req, req_idx, -1, req.input_ids))
+        elif isinstance(
+            req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        ):
+            for sub_idx, sub in enumerate(req.batch):
+                if isinstance(sub.input_ids, array):
+                    detached.append((sub, req_idx, sub_idx, sub.input_ids))
+
+    try:
+        for obj, _, _, _ in detached:
+            obj.input_ids = None
+        # Placeholder offset list to compute exact header + metadata size first.
+        prelim_specs = [
+            (req_idx, sub_idx, arr.typecode, 0, len(arr) * arr.itemsize)
+            for _, req_idx, sub_idx, arr in detached
+        ]
+        meta_bytes = pickle.dumps(
+            (reqs, prelim_specs), protocol=pickle.HIGHEST_PROTOCOL
+        )
+    finally:
+        for obj, _, _, arr in detached:
+            obj.input_ids = arr
+
+    meta_len = len(meta_bytes)
+    offset = (_PAYLOAD_HDR.size + meta_len + 7) & ~7
+    total_size = offset
+    for _, _, _, arr in detached:
+        blen = len(arr) * arr.itemsize
+        total_size = (total_size + blen + 7) & ~7
+    if total_size > len(buf):
+        return None
+
+    _PAYLOAD_HDR.pack_into(buf, 0, meta_len, len(detached))
+    buf[_PAYLOAD_HDR.size : _PAYLOAD_HDR.size + meta_len] = meta_bytes
+    cursor = offset
+    for _, _, _, arr in detached:
+        blen = len(arr) * arr.itemsize
+        if blen:
+            buf[cursor : cursor + blen] = memoryview(arr).cast("B")
+        cursor = (cursor + blen + 7) & ~7
+    return total_size
+
+
+def _unpack_reqs_from_buf(buf: memoryview, nbytes: int) -> List[Any]:
+    """Inverse of ``_pack_reqs_to_buf`` directly from a shared-memory view."""
+    meta_len, _ = _PAYLOAD_HDR.unpack_from(buf, 0)
+    reqs, specs = pickle.loads(buf[_PAYLOAD_HDR.size : _PAYLOAD_HDR.size + meta_len])
+    cursor = (_PAYLOAD_HDR.size + meta_len + 7) & ~7
+    for req_idx, sub_idx, typecode, _, blen in specs:
+        arr = array(typecode)
+        if blen:
+            arr.frombytes(buf[cursor : cursor + blen])
+        target = reqs[req_idx] if sub_idx < 0 else reqs[req_idx].batch[sub_idx]
+        target.input_ids = arr
+        cursor = (cursor + blen + 7) & ~7
+    return reqs
+
+
+def _create_shared_slab(
+    group: dist.ProcessGroup, prefix: str, nbytes: int
+) -> shared_memory.SharedMemory:
+    """Create, map on every rank of ``group``, and immediately unlink a /dev/shm slab."""
+    from sglang.srt.utils.stale_shm_cleanup import make_shm_name
+
+    ranks = dist.get_process_group_ranks(group)
+    is_creator = dist.get_rank(group) == 0
+    if is_creator:
+        slab = shared_memory.SharedMemory(
+            create=True, size=nbytes, name=make_shm_name(prefix)
+        )
+        dist.broadcast_object_list([slab.name], src=ranks[0], group=group)
+    else:
+        recv = [None]
+        dist.broadcast_object_list(recv, src=ranks[0], group=group)
+        with patch("multiprocessing.resource_tracker.register", lambda *a, **k: None):
+            slab = shared_memory.SharedMemory(name=recv[0])
+    dist.barrier(group=group)
+    if is_creator:
+        try:
+            slab.unlink()
+        except FileNotFoundError:
+            pass
+    return slab
 
 
 def _wait_tag(table, index: int, expected_tag: int, timeout_s: float, label: str) -> int:
@@ -175,9 +292,22 @@ class PP2ShmTransport:
             if tp_cpu_group is not None and self.tp_size > 1
             else None
         )
+        # Single-host payload slabs for zero-Gloo request relay (PP0->PP1) and
+        # intra-stage TP broadcast. Immediately unlinked after every rank maps.
+        self.req_payload_shm = _create_shared_slab(
+            world_cpu_group, "v100pp2req", _REQ_PAYLOAD_BYTES
+        )
+        self.tp_payload_shm = (
+            _create_shared_slab(
+                tp_cpu_group, f"v100tp{self.pp_rank}req", _REQ_PAYLOAD_BYTES
+            )
+            if self.tp_recv_exchange is not None
+            else None
+        )
 
         # Per-channel monotonically increasing sequence counters (starts at 1; 0 = empty).
         self._req_seq = 0
+        self._req_payload_seq = 0
         self._out_seq = 0
         self._proxy_seq = 0
 
@@ -212,6 +342,14 @@ class PP2ShmTransport:
         if self.tp_recv_exchange is not None:
             self.tp_recv_exchange.close()
             self.tp_recv_exchange = None
+        for attr in ("req_payload_shm", "tp_payload_shm"):
+            slab = getattr(self, attr, None)
+            if slab is not None:
+                try:
+                    slab.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         try:
             del self.table
         except Exception:
@@ -224,9 +362,9 @@ class PP2ShmTransport:
         except Exception:
             pass
 
-    # --- Channel 1: PP0 -> PP1 request poll (empty fast path) ---
+    # --- Channel 1: PP0 -> PP1 request poll & SHM payload fast path ---
 
-    def send_req_flag(self, has_payload: bool) -> None:
+    def _next_req_slot(self) -> Tuple[int, int, int]:
         self._req_seq += 1
         seq = self._req_seq
         slot = seq & (_RING - 1)
@@ -234,8 +372,39 @@ class PP2ShmTransport:
         if seq > _RING:
             prev_tag = (seq - _RING) & _TAG_MASK
             _wait_tag(self.table, base + 1, prev_tag, self.timeout_s, "pp_req_ack")
-        tag = seq & _TAG_MASK
-        self.table[base] = (tag << _VAL_BITS) | (1 if has_payload else 0)
+        return seq, base, seq & _TAG_MASK
+
+    def send_req_flag(self, has_payload: bool) -> None:
+        _, base, tag = self._next_req_slot()
+        mode = _REQ_MODE_FALLBACK if has_payload else _REQ_MODE_EMPTY
+        self.table[base] = (tag << _VAL_BITS) | mode
+
+    def send_req_payload(self, reqs: List[Any]) -> bool:
+        """Send non-empty ``reqs`` over ``req_payload_shm``; returns False on fallback."""
+        # Wait for PP1 to finish unpacking any prior SHM payload before overwriting.
+        # Uses a dedicated ack word outside the Channel 1 ring so interleaved empty
+        # polls wrapping the 4-slot ring cannot overwrite the payload ack tag.
+        if self._req_payload_seq > 0:
+            _wait_tag(
+                self.table,
+                _REQ_PAYLOAD_ACK_IDX,
+                self._req_payload_seq & _TAG_MASK,
+                self.timeout_s,
+                "pp_req_payload_ack",
+            )
+
+        nbytes = (
+            _pack_reqs_to_buf(reqs, self.req_payload_shm.buf)
+            if self.req_payload_shm is not None
+            else None
+        )
+        seq, base, tag = self._next_req_slot()
+        if nbytes is None:
+            self.table[base] = (tag << _VAL_BITS) | _REQ_MODE_FALLBACK
+            return False
+        self._req_payload_seq += 1
+        self.table[base] = (tag << _VAL_BITS) | (nbytes << 2) | _REQ_MODE_SHM
+        return True
 
     def recv_req_flag(self) -> int:
         self._req_seq += 1
@@ -246,6 +415,60 @@ class PP2ShmTransport:
         flag = _wait_tag(self.table, base, tag, self.timeout_s, "pp_req_hdr")
         self.table[base + 1] = tag << _VAL_BITS
         return flag
+
+    def recv_req_payload(self) -> Optional[List[Any]]:
+        """Receive PP0->PP1 requests: [] on empty, list on SHM fast path, None on Gloo fallback."""
+        self._req_seq += 1
+        seq = self._req_seq
+        slot = seq & (_RING - 1)
+        base = _REQ_BASE + slot * _REQ_SLOT_STRIDE
+        tag = seq & _TAG_MASK
+        val = _wait_tag(self.table, base, tag, self.timeout_s, "pp_req_hdr")
+        mode = val & 3
+        if mode == _REQ_MODE_EMPTY:
+            self.table[base + 1] = tag << _VAL_BITS
+            return []
+        if mode == _REQ_MODE_FALLBACK:
+            self.table[base + 1] = tag << _VAL_BITS
+            return None
+        nbytes = val >> 2
+        reqs = _unpack_reqs_from_buf(self.req_payload_shm.buf, nbytes)
+        self._req_payload_seq += 1
+        self.table[_REQ_PAYLOAD_ACK_IDX] = (
+            self._req_payload_seq & _TAG_MASK
+        ) << _VAL_BITS
+        self.table[base + 1] = tag << _VAL_BITS
+        return reqs
+
+    def broadcast_tp_reqs(
+        self, recv_reqs: Optional[List[Any]], tp_group
+    ) -> Optional[List[Any]]:
+        """Intra-stage TP broadcast via ``tp_payload_shm``; returns None if oversized."""
+        exchange = self.tp_recv_exchange
+        if exchange is None or self.tp_payload_shm is None:
+            return None
+        is_src = tp_group.rank == tp_group.ranks[0]
+        if is_src:
+            if not recv_reqs:
+                code = 0
+            else:
+                nbytes = _pack_reqs_to_buf(recv_reqs, self.tp_payload_shm.buf)
+                code = _TP_PAYLOAD_FALLBACK if nbytes is None else nbytes
+        else:
+            code = 0
+        size = exchange.allgather([code])[0][0]
+        if size == 0:
+            return recv_reqs if is_src else []
+        if size == _TP_PAYLOAD_FALLBACK:
+            return None
+        result = (
+            recv_reqs
+            if is_src
+            else _unpack_reqs_from_buf(self.tp_payload_shm.buf, size)
+        )
+        # Ensure every TP peer finished reading before rank 0 can overwrite the slab.
+        exchange.allgather([0])
+        return result
 
     # --- Channel 2: PP1 TP0 -> PP0 all TP ranks DFLY 1-req output ---
 

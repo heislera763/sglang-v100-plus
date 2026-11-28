@@ -876,6 +876,205 @@ class TestV100Pipeline(CustomTestCase):
                 self.assertEqual(info._prepare_cur_kv_lens_gpu_buf.data_ptr(), first_gpu_ptr)
                 self.assertEqual(info._prepare_cur_kv_lens_cpu_buf.data_ptr(), first_cpu_ptr)
 
+    def test_pp2_shm_pack_unpack_detaches_array_input_ids_and_falls_back_when_oversized(self):
+        from array import array
+        from sglang.srt.managers.io_struct import (
+            AbortReq,
+            BatchTokenizedGenerateReqInput,
+            TokenizedGenerateReqInput,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang_v100_plus.pp_shm import _pack_reqs_to_buf, _unpack_reqs_from_buf
+
+        ids_a = array("q", range(65536))
+        ids_b = array("q", range(100, 200))
+        req_a = TokenizedGenerateReqInput(
+            rid="r-single",
+            input_text=None,
+            input_ids=ids_a,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=True,
+        )
+        req_b = TokenizedGenerateReqInput(
+            rid="r-sub",
+            input_text=None,
+            input_ids=ids_b,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        batch_req = BatchTokenizedGenerateReqInput(batch=[req_b], rids=["r-sub"])
+        abort_req = AbortReq(rid="r-abort")
+        reqs = [req_a, batch_req, abort_req]
+
+        buf = memoryview(bytearray(2 * 1024 * 1024))
+        nbytes = _pack_reqs_to_buf(reqs, buf)
+        self.assertIsNotNone(nbytes)
+        # Sender's input_ids must be restored untouched.
+        self.assertIs(req_a.input_ids, ids_a)
+        self.assertIs(req_b.input_ids, ids_b)
+
+        restored = _unpack_reqs_from_buf(buf, nbytes)
+        self.assertEqual(len(restored), 3)
+        self.assertEqual(restored[0].rid, "r-single")
+        self.assertEqual(restored[0].input_ids, ids_a)
+        self.assertEqual(restored[1].batch[0].rid, "r-sub")
+        self.assertEqual(restored[1].batch[0].input_ids, ids_b)
+        self.assertEqual(restored[2].rid, "r-abort")
+
+        # Undersized buffer cleanly signals fallback without mutating sender.
+        tiny_buf = memoryview(bytearray(1024))
+        self.assertIsNone(_pack_reqs_to_buf(reqs, tiny_buf))
+        self.assertIs(req_a.input_ids, ids_a)
+
+    def test_pp2_shm_transport_multiprocess_req_relay_and_tp_broadcast(self):
+        """Real 4-rank CPU gloo test (PP2 x TP2) verifying SHM req relay and TP broadcast."""
+        import multiprocessing as mp
+        import socket
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        ctx = mp.get_context("spawn")
+        err_q = ctx.Queue()
+        procs = [
+            ctx.Process(target=_pp2_shm_worker, args=(rank, port, err_q))
+            for rank in range(4)
+        ]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=30)
+            self.assertEqual(p.exitcode, 0, f"worker exited with {p.exitcode}")
+        errors = []
+        while not err_q.empty():
+            errors.append(err_q.get())
+        self.assertEqual(errors, [])
+
+
+def _pp2_shm_worker(rank: int, port: int, err_q):
+    import os
+    from array import array
+    from types import SimpleNamespace
+    import torch.distributed as dist
+
+    from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+    from sglang.srt.sampling.sampling_params import SamplingParams
+    from sglang_v100_plus.pp_shm import PP2ShmTransport
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=4)
+    try:
+        tp0 = dist.new_group([0, 1], backend="gloo")
+        tp1 = dist.new_group([2, 3], backend="gloo")
+        pp_rank = rank // 2
+        tp_rank = rank % 2
+        tp_pg = tp0 if pp_rank == 0 else tp1
+        tp_ranks = [0, 1] if pp_rank == 0 else [2, 3]
+        tp_group = SimpleNamespace(rank=rank, ranks=tp_ranks, cpu_group=tp_pg)
+
+        shm = PP2ShmTransport(
+            world_cpu_group=dist.group.WORLD,
+            tp_cpu_group=tp_pg,
+            pp_rank=pp_rank,
+            tp_rank=tp_rank,
+            tp_size=2,
+            device="cpu",
+        )
+        try:
+            # 1) Empty poll across PP0 -> PP1 and TP broadcast
+            if pp_rank == 0 and tp_rank == 0:
+                shm.send_req_flag(False)
+            elif pp_rank == 1 and tp_rank == 0:
+                assert shm.recv_req_payload() == []
+            assert shm.broadcast_tp_reqs([] if tp_rank == 0 else None, tp_group) == []
+
+            # 2) Large 131K-token request relayed PP0 -> PP1 and broadcast across TP on both stages
+            expected_ids = array("q", range(131072))
+            if pp_rank == 0 and tp_rank == 0:
+                req = TokenizedGenerateReqInput(
+                    rid="req-131k",
+                    input_text=None,
+                    input_ids=expected_ids,
+                    input_embeds=None,
+                    mm_inputs=None,
+                    token_type_ids=None,
+                    sampling_params=SamplingParams(),
+                    return_logprob=False,
+                    logprob_start_len=-1,
+                    top_logprobs_num=0,
+                    token_ids_logprob=None,
+                    stream=True,
+                )
+                stage_reqs = shm.broadcast_tp_reqs([req], tp_group)
+                assert shm.send_req_payload([req]) is True
+            elif pp_rank == 0:
+                stage_reqs = shm.broadcast_tp_reqs(None, tp_group)
+            elif pp_rank == 1 and tp_rank == 0:
+                pulled = shm.recv_req_payload()
+                assert pulled is not None and len(pulled) == 1
+                stage_reqs = shm.broadcast_tp_reqs(pulled, tp_group)
+            else:
+                stage_reqs = shm.broadcast_tp_reqs(None, tp_group)
+
+            assert len(stage_reqs) == 1
+            assert stage_reqs[0].rid == "req-131k"
+            assert stage_reqs[0].input_ids == expected_ids
+
+            # 3) Interleave > _RING (4) empty polls between SHM payloads to verify
+            # ring wraps never overwrite the payload ack tag (regression test).
+            for _ in range(10):
+                if pp_rank == 0 and tp_rank == 0:
+                    shm.send_req_flag(False)
+                elif pp_rank == 1 and tp_rank == 0:
+                    assert shm.recv_req_payload() == []
+
+            # 4) Second sequential payload verifies ack-before-overwrite safety
+            ids2 = array("q", range(7, 4096))
+            if pp_rank == 0 and tp_rank == 0:
+                req2 = TokenizedGenerateReqInput(
+                    rid="req-2",
+                    input_text=None,
+                    input_ids=ids2,
+                    input_embeds=None,
+                    mm_inputs=None,
+                    token_type_ids=None,
+                    sampling_params=SamplingParams(),
+                    return_logprob=False,
+                    logprob_start_len=-1,
+                    top_logprobs_num=0,
+                    token_ids_logprob=None,
+                    stream=True,
+                )
+                assert shm.send_req_payload([req2]) is True
+            elif pp_rank == 1 and tp_rank == 0:
+                pulled2 = shm.recv_req_payload()
+                assert pulled2 is not None and pulled2[0].rid == "req-2"
+                assert pulled2[0].input_ids == ids2
+            dist.barrier()
+        finally:
+            shm.close()
+    except Exception as exc:
+        err_q.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
 
 if __name__ == "__main__":
     unittest.main()

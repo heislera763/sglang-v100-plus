@@ -200,6 +200,18 @@ def send_reqs(original, scheduler, recv_reqs):
         work = scheduler._pp_verdict_send_work
         scheduler._pp_verdict_send_work = []
         return work
+    if hasattr(shm, "send_req_payload"):
+        if is_leader:
+            from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
+
+            sent_shm = shm.send_req_payload(strip_mm_features_for_pp_relay(recv_reqs))
+        else:
+            sent_shm = True
+        if sent_shm:
+            work = scheduler._pp_verdict_send_work
+            scheduler._pp_verdict_send_work = []
+            return work
+        return original(scheduler, recv_reqs)
     if is_leader:
         shm.send_req_flag(True)
     return original(scheduler, recv_reqs)
@@ -216,7 +228,11 @@ def pull_raw_reqs(original, receiver):
             and parallel.attn_tp_rank == 0
             and parallel.attn_cp_rank == 0
         ):
-            if shm.recv_req_flag() == 0:
+            if hasattr(shm, "recv_req_payload"):
+                fast = shm.recv_req_payload()
+                if fast is not None:
+                    return fast
+            elif shm.recv_req_flag() == 0:
                 return []
     return original(receiver)
 
@@ -234,6 +250,10 @@ def broadcast_reqs(original, receiver, recv_reqs, local_reqs=None):
             merged = (
                 [*recv_reqs, *(local_reqs or [])] if recv_reqs is not None else None
             )
+            if hasattr(shm, "broadcast_tp_reqs"):
+                fast = shm.broadcast_tp_reqs(merged, parallel.tp_group)
+                if fast is not None:
+                    return fast
             return _broadcast_via_exchange(
                 merged,
                 exchange=shm.tp_recv_exchange,
