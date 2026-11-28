@@ -718,6 +718,45 @@ class TestHunyuanDetectorFunctionCallParser(CustomTestCase):
         self.assertTrue(parser.has_tool_call("<tool_calls>foo</tool_calls>"))
         self.assertFalse(parser.has_tool_call("no tools here"))
 
+    def test_hunyuan_vocab_scan_cached_per_tokenizer(self):
+        from sglang.srt.function_call.hunyuan_detector import resolve_hunyuan_tokens
+
+        class CountingTokenizer:
+            def __init__(self, vocab):
+                self._vocab = vocab
+                self.calls = 0
+
+            def get_vocab(self):
+                self.calls += 1
+                return self._vocab
+
+        hy4_tok = CountingTokenizer(
+            {
+                "<tool_calls:opensource>": 1,
+                "<tool_call:opensource>": 2,
+                "<arg_key:opensource>": 3,
+                "<arg_value:opensource>": 4,
+                "<think:opensource>": 5,
+            }
+        )
+        d1 = HunyuanDetector(hy4_tok)
+        d2 = HunyuanDetector(hy4_tok)
+        toks = resolve_hunyuan_tokens(hy4_tok)
+        self.assertEqual(hy4_tok.calls, 1)
+        self.assertFalse(d1._has_tool_sep)
+        self.assertFalse(d2._has_tool_sep)
+        self.assertEqual(d1.bot_token, "<tool_calls:opensource>")
+        self.assertEqual(toks["think"], "<think:opensource>")
+        # Mutating returned dict must not corrupt the cached entry.
+        toks["think"] = "mutated"
+        self.assertEqual(resolve_hunyuan_tokens(hy4_tok)["think"], "<think:opensource>")
+
+        hy3_tok = CountingTokenizer({"<tool_sep:opensource>": 1})
+        d3 = HunyuanDetector(hy3_tok)
+        self.assertEqual(hy3_tok.calls, 1)
+        self.assertTrue(d3._has_tool_sep)
+        self.assertEqual(d3.tool_sep_token, "<tool_sep:opensource>")
+
 
 if __name__ == "__main__":
     unittest.main()

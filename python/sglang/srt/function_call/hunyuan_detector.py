@@ -1,7 +1,8 @@
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
+from weakref import WeakKeyDictionary
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import envs
@@ -33,6 +34,58 @@ _HUNYUAN_TOKEN_RE = re.compile(
     r"^<(?P<name>" + "|".join(_HUNYUAN_TOKEN_NAMES) + r")(?::[^>]+)?>$"
 )
 
+_HUNYUAN_DEFAULT_TOKENS: Dict[str, str] = {
+    name: f"<{name}>" for name in _HUNYUAN_TOKEN_NAMES
+}
+_HUNYUAN_VOCAB_CACHE: "WeakKeyDictionary[Any, Tuple[Dict[str, str], bool]]" = (
+    WeakKeyDictionary()
+)
+
+
+def _inspect_hunyuan_vocab(tokenizer) -> Tuple[Dict[str, str], bool]:
+    """Single-pass cached scan of ``tokenizer.get_vocab()`` for Hunyuan tokens.
+
+    Avoids rebuilding a 120K-entry Python dict from Rust and regex-scanning the
+    full vocabulary multiple times on every ``/v1/chat/completions`` request.
+    """
+    if tokenizer is None:
+        return dict(_HUNYUAN_DEFAULT_TOKENS), True
+    try:
+        cached = _HUNYUAN_VOCAB_CACHE.get(tokenizer)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+
+    tokens: Dict[str, str] = {}
+    has_tool_sep = True
+    vocab = None
+    try:
+        vocab = tokenizer.get_vocab()
+    except Exception as e:
+        logger.warning("Failed to read Hunyuan tokenizer vocab: %s", e)
+        vocab = None
+    if isinstance(vocab, dict):
+        has_tool_sep = False
+        for tok in vocab:
+            if not isinstance(tok, str):
+                continue
+            m = _HUNYUAN_TOKEN_RE.match(tok)
+            if m:
+                name = m.group("name")
+                tokens[name] = tok
+                if name == "tool_sep":
+                    has_tool_sep = True
+    for name in _HUNYUAN_TOKEN_NAMES:
+        tokens.setdefault(name, f"<{name}>")
+    result = (tokens, has_tool_sep)
+    if isinstance(vocab, dict):
+        try:
+            _HUNYUAN_VOCAB_CACHE[tokenizer] = result
+        except TypeError:
+            pass
+    return result
+
 
 def resolve_hunyuan_tokens(tokenizer) -> Dict[str, str]:
     """Map bare token names to their real (possibly suffixed) strings in vocab.
@@ -41,24 +94,8 @@ def resolve_hunyuan_tokens(tokenizer) -> Dict[str, str]:
     when the tokenizer carries no suffixed form, so the same detector serves
     both the preview (suffix-less) and shipping (suffixed) Hy3 tokenizers.
     """
-    tokens: Dict[str, str] = {}
-    vocab = None
-    if tokenizer is not None:
-        try:
-            vocab = tokenizer.get_vocab()
-        except Exception as e:
-            logger.warning("Failed to read Hunyuan tokenizer vocab: %s", e)
-            vocab = None
-    if isinstance(vocab, dict):
-        for tok in vocab:
-            if not isinstance(tok, str):
-                continue
-            m = _HUNYUAN_TOKEN_RE.match(tok)
-            if m:
-                tokens[m.group("name")] = tok
-    for name in _HUNYUAN_TOKEN_NAMES:
-        tokens.setdefault(name, f"<{name}>")
-    return tokens
+    tokens, _ = _inspect_hunyuan_vocab(tokenizer)
+    return dict(tokens)
 
 
 class HunyuanDetector(BaseFormatDetector):
@@ -104,20 +141,9 @@ class HunyuanDetector(BaseFormatDetector):
         super().__init__()
 
         # Hy4 dropped <tool_sep> from its vocab entirely; Hy3 carries it (bare
-        # or suffixed). Detect the dialect from the vocab, not from the
-        # resolved literal (which falls back to "<tool_sep>" for both).
-        self._has_tool_sep = True
-        if tokenizer is not None:
-            try:
-                self._has_tool_sep = any(
-                    re.fullmatch(r"<tool_sep(?::[^>]+)?>", tok)
-                    for tok in tokenizer.get_vocab()
-                    if isinstance(tok, str)
-                )
-            except Exception:
-                pass
-
-        t = resolve_hunyuan_tokens(tokenizer)
+        # or suffixed). Detect the dialect from the cached vocab scan, not from
+        # the resolved literal (which falls back to "<tool_sep>" for both).
+        t, self._has_tool_sep = _inspect_hunyuan_vocab(tokenizer)
         tool_calls = t["tool_calls"]
         tool_call = t["tool_call"]
         tool_sep = t["tool_sep"]
