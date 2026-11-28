@@ -20,9 +20,14 @@ from sglang.srt.parser.glm53_chat_template import (
     render_glm53_flash_segments,
     render_glm53_segments,
 )
+from sglang.srt.parser.hy4_chat_template import (
+    render_hy4_flash_max_segments,
+    render_hy4_flash_segments,
+)
 from sglang.srt.parser.template_detection import (
     ReasoningToggleConfig,
     is_glm53_template,
+    is_hy4_flash_template,
 )
 
 
@@ -68,8 +73,29 @@ GLM53_FLASH = PythonChatTemplate(
     **_GLM53_FEATURES,
 )
 
+_HY4_FLASH_FEATURES: Dict[str, Any] = dict(
+    content_format="openai",
+    reasoning_config=ReasoningToggleConfig(special_case="hunyuan_effort"),
+    may_reorder_tool_results=True,
+    supports_inline_system=True,
+    reasoning_parser="hunyuan",
+    tool_call_parser="hunyuan",
+)
+
+HY4_FLASH = PythonChatTemplate(
+    name="hy4-flash",
+    render_segments=render_hy4_flash_segments,
+    **_HY4_FLASH_FEATURES,
+)
+HY4_FLASH_MAX = PythonChatTemplate(
+    name="hy4-flash-max",
+    render_segments=render_hy4_flash_max_segments,
+    **_HY4_FLASH_FEATURES,
+)
+
 PYTHON_CHAT_TEMPLATES: Dict[str, PythonChatTemplate] = {
-    template.name: template for template in (GLM53, GLM53_FLASH)
+    template.name: template
+    for template in (GLM53, GLM53_FLASH, HY4_FLASH, HY4_FLASH_MAX)
 }
 
 _GLM53_TEMPLATES_BY_ARCH = {
@@ -89,7 +115,9 @@ def may_replace_jinja_template(hf_chat_template: Optional[str]) -> bool:
     Only the checkpoint's template is inspected, so callers can skip loading
     the model config for every other template.
     """
-    return isinstance(hf_chat_template, str) and is_glm53_template(hf_chat_template)
+    return isinstance(hf_chat_template, str) and (
+        is_glm53_template(hf_chat_template) or is_hy4_flash_template(hf_chat_template)
+    )
 
 
 def resolve_python_chat_template(
@@ -101,10 +129,21 @@ def resolve_python_chat_template(
     ship different templates, so the architecture alone does not decide: the
     checkpoint's template must be a GLM-5.3 one, and its multimodal block must
     match the architecture (GLM-5.3 is text-only, GLM-5.3-Flash multimodal).
+    Hy4-Flash matches ``HYV4FlashForConditionalGeneration`` and selects the
+    effort variant matching the checkpoint's Jinja source.
     """
     architectures = getattr(hf_config, "architectures", None) or []
-    template = _GLM53_TEMPLATES_BY_ARCH.get(architectures[0] if architectures else "")
-    if template is None or not may_replace_jinja_template(hf_chat_template):
+    arch = architectures[0] if architectures else ""
+    if arch == "HYV4FlashForConditionalGeneration":
+        if not isinstance(hf_chat_template, str) or not is_hy4_flash_template(
+            hf_chat_template
+        ):
+            return None
+        if "reasoning_effort not in ['max', 'high', 'no_think']" in hf_chat_template:
+            return HY4_FLASH_MAX
+        return HY4_FLASH
+    template = _GLM53_TEMPLATES_BY_ARCH.get(arch)
+    if template is None or not is_glm53_template(hf_chat_template):
         return None
     multimodal = "<|begin_of_image|>" in hf_chat_template
     if multimodal != (template is GLM53_FLASH):

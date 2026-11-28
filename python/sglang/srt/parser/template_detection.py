@@ -737,6 +737,24 @@ def is_glm53_template(template: Optional[str]) -> bool:
     )
 
 
+def is_hy4_flash_template(template: Optional[str]) -> bool:
+    """True if ``template`` is a stock Hy4-Flash ``:opensource`` chat template."""
+    if not template:
+        return False
+    return (
+        "HYTK = ':opensource'" in template
+        and "<｜hy_start{}｜>" in template
+        and "<｜reasoning_mode{}｜>" in template
+        and "merge_tool_responses" in template
+        and "render_tool_responses" in template
+        and "fallback_strategy == 'reasoning_toolcall_retry'" in template
+        and (
+            "reasoning_effort not in ['no_think', 'high']" in template
+            or "reasoning_effort not in ['max', 'high', 'no_think']" in template
+        )
+    )
+
+
 def detect_inline_system_support(chat_template: Optional[str]) -> bool:
     """True if mid-conversation ``role: "system"`` renders inline; False if the
     template raises or silently drops it (then merge into the leading block).

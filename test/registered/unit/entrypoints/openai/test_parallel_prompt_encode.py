@@ -773,5 +773,144 @@ class TestPromptSegments(_EncodeCase):
         self.assertNotIn("hello world " * 30, encoder.cache)
 
 
+class TestIncrementalPrefixCache(_EncodeCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, ppe, "_prefix_caches", ppe._prefix_caches)
+        ppe._prefix_caches = weakref.WeakKeyDictionary()
+        self._no_min_chars()
+        self.tokenizer = _tokenizer()
+
+    def test_multi_turn_appends_only_encode_the_new_suffix(self):
+        base = (
+            "<|user|>\n" + "the quick brown fox jumps over the lazy dog\n" * 120
+            + "<|assistant|>\n<think>plan</think>done"
+        )
+        turn2 = base + "<|user|>\ntool output line 1\n<|assistant|>\n<think>"
+        turn3 = turn2 + "next step</think>final<|user|>\nok<|assistant|>\n"
+        self.assertEqual(
+            ppe.parallel_prompt_encode(self.tokenizer, base, {}),
+            self.tokenizer.encode(base),
+        )
+        # On turn2 and turn3, the backend must only encode the new tail, not base.
+        calls = []
+        orig_encode_batch = self.tokenizer._tokenizer.encode_batch
+
+        class _SpyBackend:
+            def __getattr__(self, name):
+                return getattr(self.orig, name)
+
+            def __init__(self, orig):
+                self.orig = orig
+
+            def encode_batch(self, pieces, **kwargs):
+                calls.append(list(pieces))
+                return self.orig.encode_batch(pieces, **kwargs)
+
+        plan = ppe._plan_for(self.tokenizer)
+        spy = _SpyBackend(plan[0])
+        ppe._plans[self.tokenizer] = (spy, *plan[1:])
+        self.assertEqual(
+            ppe.parallel_prompt_encode(self.tokenizer, turn2, {}),
+            self.tokenizer.encode(turn2),
+        )
+        self.assertEqual(
+            ppe.parallel_prompt_encode(self.tokenizer, turn3, {}),
+            self.tokenizer.encode(turn3),
+        )
+        self.assertEqual(len(calls), 2)
+        # Each incremental call encodes far fewer chars than the full conversation.
+        self.assertLess(sum(map(len, calls[0])), 200)
+        self.assertLess(sum(map(len, calls[1])), 200)
+        # Exact repeat hits cache with zero backend calls.
+        self.assertEqual(
+            ppe.parallel_prompt_encode(self.tokenizer, turn3, {}),
+            self.tokenizer.encode(turn3),
+        )
+        self.assertEqual(len(calls), 2)
+
+    def test_mid_conversation_edit_reuses_earlier_prefix_and_matches_exact_ids(self):
+        turns = [
+            f"<|user|>\nquestion {i} " + "hello world " * 40
+            + f"<|assistant|>\n<think>reason {i}</think>answer {i}"
+            for i in range(12)
+        ]
+        full = "".join(turns)
+        # Branch where turn 10's thinking is stripped and turn 11 is replaced.
+        branched = (
+            "".join(turns[:10])
+            + f"<|user|>\nquestion 10 " + "hello world " * 40
+            + "<|assistant|>\nanswer 10<|user|>\nfollow-up<|assistant|>\n"
+        )
+        self.assertEqual(
+            ppe.parallel_prompt_encode(self.tokenizer, full, {}),
+            self.tokenizer.encode(full),
+        )
+        self.assertEqual(
+            ppe.parallel_prompt_encode(self.tokenizer, branched, {}),
+            self.tokenizer.encode(branched),
+        )
+
+    def test_overlapping_added_tokens_are_excluded_from_prefix_cuts(self):
+        tokenizer = _tokenizer(
+            lambda b: b.add_tokens(
+                [
+                    AddedToken(token, normalized=False)
+                    for token in ("<think>extra", "x<|user|>", "<sop>!")
+                ]
+            )
+        )
+        first = (
+            "<|assistant|>\n" + "hello world " * 250 + "<|assistant|>\n<think>"
+        )
+        second = first + "extra tail"
+        self.assertEqual(
+            ppe.parallel_prompt_encode(tokenizer, first, {}),
+            tokenizer.encode(first),
+        )
+        self.assertEqual(
+            ppe.parallel_prompt_encode(tokenizer, second, {}),
+            tokenizer.encode(second),
+        )
+
+    def test_prefix_cache_respects_entry_and_token_budgets(self):
+        with (
+            unittest.mock.patch.object(ppe, "_PREFIX_CACHE_MAX_ENTRIES", 3),
+            unittest.mock.patch.object(ppe, "_PREFIX_CACHE_MAX_TOKENS", 5000),
+        ):
+            for i in range(6):
+                text = (
+                    f"<|user|>\nturn {i} "
+                    + "the quick brown fox jumps over the lazy dog\n" * 60
+                    + "<|assistant|>\n"
+                )
+                self.assertEqual(
+                    ppe.parallel_prompt_encode(self.tokenizer, text, {}),
+                    self.tokenizer.encode(text),
+                )
+        cache = ppe._prefix_caches[self.tokenizer]
+        self.assertLessEqual(len(cache.entries), 3)
+        self.assertLessEqual(cache.cached_tokens, 5000)
+
+    def test_sub_min_chars_chat_prompt_caches_prefix_without_chunk_splitting(self):
+        # Prompt is >= _PREFIX_CACHE_MIN_CHARS (4096) but below min_chars (32768).
+        base = (
+            "<|user|>\n"
+            + "the quick brown fox jumps over the lazy dog\n" * 120
+            + "<|assistant|>\n<think>plan</think>ok"
+        )
+        turn2 = base + "<|user|>\ntool reply\n<|assistant|>\n<think>"
+        self.assertGreaterEqual(len(base), ppe._PREFIX_CACHE_MIN_CHARS)
+        self.assertLess(len(turn2), 32768)
+        with envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.override(32768):
+            with unittest.mock.patch.object(
+                ppe, "split_prompt", side_effect=AssertionError("chunked path taken")
+            ):
+                got1 = ppe.parallel_prompt_encode(self.tokenizer, base, {})
+                got2 = ppe.parallel_prompt_encode(self.tokenizer, turn2, {})
+        self.assertEqual(got1, self.tokenizer.encode(base))
+        self.assertEqual(got2, self.tokenizer.encode(turn2))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

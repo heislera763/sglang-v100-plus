@@ -57,6 +57,14 @@ _MAX_CHUNKS = 64
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
 _SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
 
+# Multi-turn prefix cache for `parallel_prompt_encode`: keeps recent rendered
+# prompts and their safe added-token cut offsets so repeated agent/tool turns
+# only re-encode the newly appended suffix.
+_PREFIX_CACHE_MIN_CHARS = 4096
+_PREFIX_CACHE_MAX_ENTRIES = 8
+_PREFIX_CACHE_MAX_TOKENS = 2 << 20
+_PREFIX_CACHE_MAX_CUTS = 1024
+
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
 _SAFE_PRE_TOKENIZERS = {
@@ -87,6 +95,7 @@ _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
+_prefix_caches = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
@@ -259,6 +268,181 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     return chunks
 
 
+def _prefix_eq(a: str, b: str, end: int) -> bool:
+    """Fast equality check on ``a[:end] == b[:end]`` with quick tail rejection."""
+    if len(a) < end or len(b) < end:
+        return False
+    tail_start = max(0, end - 64)
+    if a[tail_start:end] != b[tail_start:end]:
+        return False
+    return a[:end] == b[:end]
+
+
+class _PromptPrefixCache:
+    """Per-tokenizer incremental prefix cache at context-free added-token cuts.
+
+    Only raw added tokens verified by ``_cuts_at`` (no other added token
+    contains or overlaps them) are recorded as cut points. Because a HF fast
+    tokenizer matches those tokens identically regardless of surrounding text
+    and restarts normalizer/pre-tokenizer/BPE after every added token, reusing
+    cached token IDs up to any matching cut point is bit-exact.
+    """
+
+    def __init__(self, plan):
+        backend, _, pattern, _, _ = plan
+        added = backend.get_added_tokens_decoder()
+        all_tokens = [t.content for t in added.values() if t.content]
+        self.raw_tokens = {
+            t.content for t in added.values() if t.content and not t.normalized
+        }
+        self.all_tokens = all_tokens
+        self.max_raw_len = max(map(len, self.raw_tokens), default=0)
+        self.pattern = pattern
+        self._safe_cut: dict[str, bool] = {}
+        self.lock = threading.Lock()
+        # key (int seq) -> (prefix_str, tail_str, cuts[(char_end, tok_end)], ids_list)
+        # Splitting `text` into `prefix_str = text[:cuts[-1][0]]` and
+        # `tail_str = text[cuts[-1][0]:]` lets the common multi-turn append path
+        # verify the prefix via zero-copy `text.startswith(prefix_str)`.
+        self.entries: OrderedDict[
+            int, tuple[str, str, list[tuple[int, int]], list[int]]
+        ] = OrderedDict()
+        self.cached_tokens = 0
+        self._next_key = 0
+
+    def is_safe_raw_token(self, token: str) -> bool:
+        if token not in self.raw_tokens:
+            return False
+        safe = self._safe_cut.get(token)
+        if safe is None:
+            safe = self._safe_cut[token] = _cuts_at(token, self.all_tokens)
+        return safe
+
+    def _safe_end_token(self, piece: str) -> bool:
+        """Whether ``piece`` ends with a safe, context-independent raw added token."""
+        if not piece or self.pattern is None or self.max_raw_len == 0:
+            return False
+        # Inspect the last `2 * max_raw_len` chars so a match right at the end
+        # cannot be shadowed by an earlier match starting near the boundary.
+        window = piece[-2 * self.max_raw_len :] if len(piece) > 2 * self.max_raw_len else piece
+        last_match = None
+        for m in self.pattern.finditer(window):
+            last_match = m
+        return (
+            last_match is not None
+            and last_match.end() == len(window)
+            and self.is_safe_raw_token(last_match.group(0))
+        )
+
+    def split_tail_at_last_safe_cut(self, piece: str) -> list[str]:
+        """Split ``piece`` after its last safe raw added token (if interior)."""
+        if not piece or self.pattern is None or self.max_raw_len == 0:
+            return [piece] if piece else []
+        cut = None
+        for m in self.pattern.finditer(piece):
+            if m.end() < len(piece) and self.is_safe_raw_token(m.group(0)):
+                cut = m.end()
+        if cut is None:
+            return [piece]
+        return [piece[:cut], piece[cut:]]
+
+    def lookup(
+        self, text: str
+    ) -> tuple[int, list[int], list[tuple[int, int]]] | None:
+        """Return ``(cut_char, prefix_ids, prefix_cuts)`` for the longest match.
+
+        ``prefix_ids`` is an owned list safe for the caller to extend or return.
+        """
+        best_char = 0
+        best_entry = None
+        best_tok = 0
+        best_cuts_len = 0
+        text_len = len(text)
+        with self.lock:
+            for key in reversed(self.entries):
+                prefix_str, tail_str, cuts, prev_ids = self.entries[key]
+                if not cuts:
+                    continue
+                last_char, last_tok = cuts[-1]
+                # Exact repeat fast path: zero-copy tail check + C memcmp prefix.
+                if (
+                    text_len == last_char + len(tail_str)
+                    and text.endswith(tail_str)
+                    and text.startswith(prefix_str)
+                ):
+                    self.entries.move_to_end(key)
+                    return text_len, prev_ids.copy(), list(cuts)
+                # Common multi-turn append fast path: zero-copy `startswith`.
+                if last_char > best_char and text.startswith(prefix_str):
+                    self.entries.move_to_end(key)
+                    return last_char, prev_ids[:last_tok], list(cuts)
+                # Quick reject if even the first cut doesn't match.
+                first_char = cuts[0][0]
+                if text_len < first_char or not _prefix_eq(text, prefix_str, first_char):
+                    continue
+                lo, hi, hit = 0, len(cuts) - 2, 0
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    c_end = cuts[mid][0]
+                    if _prefix_eq(text, prefix_str, c_end):
+                        hit = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                c_end, t_end = cuts[hit]
+                if c_end > best_char:
+                    best_char = c_end
+                    best_entry = (key, prev_ids, cuts)
+                    best_tok = t_end
+                    best_cuts_len = hit + 1
+            if best_entry is not None:
+                key, prev_ids, cuts = best_entry
+                self.entries.move_to_end(key)
+                return best_char, prev_ids[:best_tok], list(cuts[:best_cuts_len])
+        return None
+
+    def record(
+        self,
+        text: str,
+        cuts: list[tuple[int, int]],
+        ids: list[int],
+    ) -> None:
+        if not cuts or len(ids) > _PREFIX_CACHE_MAX_TOKENS:
+            return
+        if len(cuts) > _PREFIX_CACHE_MAX_CUTS:
+            # Keep every second older cut and keep dense cuts near the tail.
+            keep_tail = _PREFIX_CACHE_MAX_CUTS // 2
+            head = cuts[:-keep_tail:2]
+            cuts = head + cuts[-keep_tail:]
+        last_char = cuts[-1][0]
+        prefix_str = text[:last_char]
+        tail_str = text[last_char:]
+        ids_copy = ids.copy()
+        with self.lock:
+            self._next_key += 1
+            self.entries[self._next_key] = (prefix_str, tail_str, cuts, ids_copy)
+            self.cached_tokens += len(ids_copy)
+            while (
+                len(self.entries) > _PREFIX_CACHE_MAX_ENTRIES
+                or self.cached_tokens > _PREFIX_CACHE_MAX_TOKENS
+            ) and len(self.entries) > 1:
+                _, (_, _, _, old_ids) = self.entries.popitem(last=False)
+                self.cached_tokens -= len(old_ids)
+
+
+def _prefix_cache_for(tokenizer, plan) -> _PromptPrefixCache | None:
+    if plan[2] is None:
+        return None
+    try:
+        cache = _prefix_caches.get(tokenizer)
+    except TypeError:
+        return None
+    if cache is None:
+        cache = _PromptPrefixCache(plan)
+        _prefix_caches[tokenizer] = cache
+    return cache
+
+
 def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
     global _parallel_ok, _parallel_pid
@@ -267,11 +451,13 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         _parallel_pid = pid
         _parallel_ok = None
     encode_kwargs = encode_kwargs or {}
+    min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    cache_min_chars = min(_PREFIX_CACHE_MIN_CHARS, min_chars)
     if (
         _parallel_ok is False
         or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
-        or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+        or len(text) < cache_min_chars
         or set(encode_kwargs) - {"add_special_tokens"}
     ):
         return tokenizer.encode(text, **encode_kwargs)
@@ -287,9 +473,58 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+
+    prefix_cache = _prefix_cache_for(tokenizer, plan)
+    if prefix_cache is not None and (_parallel_ok is not None or len(text) < min_chars):
+        hit = prefix_cache.lookup(text)
+        if hit is not None:
+            cut_char, ids, cuts = hit
+            if cut_char == len(text):
+                return ids
+            suffix = text[cut_char:]
+            suffix_chunks = (
+                split_prompt(suffix, pattern, npattern, intra)
+                if len(suffix) >= min_chars
+                else [suffix]
+            )
+            if suffix_chunks:
+                tail_split = prefix_cache.split_tail_at_last_safe_cut(
+                    suffix_chunks[-1]
+                )
+                suffix_chunks = suffix_chunks[:-1] + tail_split
+            encodings = backend.encode_batch(suffix_chunks, add_special_tokens=False)
+            char_pos = cut_char
+            tok_pos = len(ids)
+            for piece, enc in zip(suffix_chunks, encodings):
+                piece_ids = enc.ids
+                ids.extend(piece_ids)
+                char_pos += len(piece)
+                tok_pos += len(piece_ids)
+                if prefix_cache._safe_end_token(piece):
+                    cuts.append((char_pos, tok_pos))
+            prefix_cache.record(text, cuts, ids)
+            return ids
+
+    if len(text) < min_chars:
+        if prefix_cache is not None:
+            tail_split = prefix_cache.split_tail_at_last_safe_cut(text)
+            if len(tail_split) == 2:
+                ids0 = backend.encode(tail_split[0], add_special_tokens=False).ids
+                ids1 = backend.encode(tail_split[1], add_special_tokens=False).ids
+                ids = ids0 + ids1
+                cuts = [(len(tail_split[0]), len(ids0))]
+                if prefix_cache._safe_end_token(tail_split[1]):
+                    cuts.append((len(text), len(ids)))
+                prefix_cache.record(text, cuts, ids)
+                return ids
+        return tokenizer.encode(text, **encode_kwargs)
+
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
+    if prefix_cache is not None:
+        tail_split = prefix_cache.split_tail_at_last_safe_cut(chunks[-1])
+        chunks = chunks[:-1] + tail_split
 
     check = _parallel_ok is None
     if check:
@@ -306,7 +541,18 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
                 "this process (TOKENIZERS_PARALLELISM off or process forked after "
                 "tokenizers used its pool); using the original encode."
             )
-    return list(chain.from_iterable(e.ids for e in encodings))
+    ids = list(chain.from_iterable(e.ids for e in encodings))
+    if prefix_cache is not None and _parallel_ok is not False:
+        cuts = []
+        char_pos = 0
+        tok_pos = 0
+        for piece, enc in zip(chunks, encodings):
+            char_pos += len(piece)
+            tok_pos += len(enc.ids)
+            if prefix_cache._safe_end_token(piece):
+                cuts.append((char_pos, tok_pos))
+        prefix_cache.record(text, cuts, ids)
+    return ids
 
 
 def _cuts_at(token, added_tokens):

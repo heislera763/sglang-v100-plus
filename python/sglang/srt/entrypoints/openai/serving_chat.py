@@ -2005,13 +2005,19 @@ class OpenAIServingChat(OpenAIServingBase):
                     message, strict=history_tool_call_arguments == "strict"
                 )
 
-        prompt_ids = self._encode_messages(
-            copy.deepcopy(messages),
-            request,
-            thinking_mode,
-            tools=tools,
-            image_data=image_data,
-        )
+        if (
+            self._encoding_adapter is not None
+            or type(self)._encode_messages is not OpenAIServingChat._encode_messages
+        ):
+            prompt_ids = self._encode_messages(
+                copy.deepcopy(messages),
+                request,
+                thinking_mode,
+                tools=tools,
+                image_data=image_data,
+            )
+        else:
+            prompt_ids = None
 
         if prompt_ids is not None:
             if image_data and not is_multimodal:
@@ -2090,7 +2096,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 messages = self._canonicalize_tool_message_order(
                     messages, sort_text_runs=self.is_minimax_m3
                 )
-            for msg_dict in copy.deepcopy(messages):
+            for msg_dict in messages:
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
 
@@ -2154,13 +2160,37 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            # Text-only turns on multimodal models (e.g. Hy4, Qwen3.8, GLM-5.3-Flash)
+            # pass `prompt_ids` directly to GenerateReqInput via
+            # `_can_reuse_text_only_prompt_ids`, so decoding the full prompt back
+            # to text and hashing it into `_chat_template_cache` is wasted work.
+            needs_decoded_prompt = False
+            if is_multimodal:
+                hf_cfg = getattr(
+                    getattr(self.tokenizer_manager, "model_config", None),
+                    "hf_config",
+                    None,
+                )
+                architectures = getattr(hf_cfg, "architectures", None) or ()
+                is_moss_vl = "MossVLForConditionalGeneration" in architectures
+                needs_decoded_prompt = not (
+                    not is_moss_vl
+                    and self.chat_encoding_spec is None
+                    and self.template_manager.chat_template_name is None
+                    and not self._prompt_text_round_trip_is_lossy
+                    and not self._tokenizer_auto_adds_specials
+                    and not image_data
+                    and not video_data
+                    and not audio_data
+                    and not modalities
+                )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
-                    use_cache=is_multimodal,
+                    use_cache=needs_decoded_prompt,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -2177,7 +2207,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
-                        use_cache=is_multimodal,
+                        use_cache=needs_decoded_prompt,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -2194,7 +2224,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 # The cached decode corresponds to prompt_ids before the prefix.
                 decoded_prompt = None
 
-            if is_multimodal:
+            if needs_decoded_prompt:
                 prompt = (
                     decoded_prompt
                     if decoded_prompt is not None
