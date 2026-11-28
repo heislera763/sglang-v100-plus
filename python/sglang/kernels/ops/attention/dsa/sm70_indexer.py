@@ -287,7 +287,7 @@ def _unpack_shared_index_pages(
     Scales,
     width,
     page_stride,
-    ROWS: tl.constexpr,
+    ROWS,
     BR: tl.constexpr,
     PAGE: tl.constexpr,
     BT: tl.constexpr,
@@ -339,7 +339,7 @@ def shared_paged_scores_sm70(
     lengths = lengths.reshape(rows).contiguous()
     page = cache.shape[1] if cache_page is None else cache_page
     resolved_table_page = page if table_page is None else table_page
-    if rows and width and rows <= 16:
+    if rows and width:
         from sglang.kernels.ops.attention.dsa.sm70_fused_paged_indexer import (
             fused_shared_paged_scores_sm70,
             sm70_fused_paged_indexer_supported,

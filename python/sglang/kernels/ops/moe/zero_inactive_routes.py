@@ -11,10 +11,10 @@ def _zero_inactive(
     IDS,
     EXPERTS,
     COUNT,
-    ROWS: tl.constexpr,
+    ROWS,
     N: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    CAPACITY: tl.constexpr,
+    CAPACITY,
     PREFIX_COUNT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):

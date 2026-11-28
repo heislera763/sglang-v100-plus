@@ -262,9 +262,9 @@ def _window_union_ids(
     lengths,
     union,
     WIDTH: tl.constexpr,
-    BANK: tl.constexpr,
+    BANK,
     BLOCK: tl.constexpr,
-    GROUP: tl.constexpr,
+    GROUP,
 ):
     group = tl.program_id(0)
     col = tl.arange(0, BLOCK)
@@ -291,10 +291,10 @@ def _sink_softmax(
     probs,
     num_slots,
     HEADS: tl.constexpr,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
     WINDOW: tl.constexpr,
-    GROUP: tl.constexpr,
+    GROUP,
     scale,
 ):
     row = tl.program_id(0)
@@ -438,7 +438,7 @@ def sparse_mla_sm70(
     if (
         not split
         and not ordered_window
-        and rows >= 128
+        and rows >= 8
         and qk_dim == 576
         and (heads, indices.shape[1]) in ((4, 2048), (8, 2048), (16, 512))
     ):

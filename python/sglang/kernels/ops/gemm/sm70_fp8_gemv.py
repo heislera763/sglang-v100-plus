@@ -34,6 +34,17 @@ def _wmma_module(rows, group):
     )
 
 
+@cache_once
+def _wmma_tiled_module(bm, group):
+    args = make_cpp_args(bm, group)
+    return load_jit(
+        "sm70_fp8_wmma_tiled",
+        *args,
+        cuda_files=["gemm/sm70_fp8_gemv.cuh"],
+        cuda_wrappers=[("run", f"sm70_fp8_wmma_tiled_run<{args}>")],
+    )
+
+
 @triton.jit
 def _fp8_partial(
     X,
@@ -203,4 +214,65 @@ def sm70_fp8_gemv(x, weight, scales, output, partials):
         num_warps=4,
         enable_fp_fusion=False,
     )
+    return output
+
+
+def sm70_fp8_wmma_tiled(x, weight, scales, output, *, bm=None, splits=None):
+    """Apply packed E4M3/FP16-scale weights via fused tiled Volta HMMA (zero unpack buffer)."""
+    rows, k = x.shape
+    groups, pn = scales.shape
+    pk = weight.shape[0] * 16
+    n = output.shape[1]
+    group = pk // groups
+    if (
+        x.device.type != "cuda"
+        or torch.cuda.get_device_capability(x.device) != (7, 0)
+        or x.dtype != torch.float16
+        or weight.dtype != torch.int32
+        or scales.dtype != torch.float16
+        or output.dtype != torch.float16
+        or rows < 1
+        or group not in (32, 128)
+        or pk != groups * group
+        or pk % 128
+        or pn % 128
+        or not 0 < k <= pk
+        or not 0 < n <= pn
+        or weight.shape != (pk // 16, 4 * pn)
+        or output.shape != (rows, n)
+    ):
+        raise ValueError("Unsupported SM70 packed FP8 tiled WMMA layout")
+    if any(
+        t.device != x.device or not t.is_contiguous()
+        for t in (x, weight, scales, output)
+    ):
+        raise ValueError("SM70 FP8 tiled WMMA requires contiguous colocated tensors")
+
+    if bm is None:
+        bm = 32
+    total_kb = pk // 128
+    n_tiles = pn // (256 if pn % 256 == 0 else 128)
+    m_tiles = (rows + bm - 1) // bm
+    if splits is None:
+        base_ctas = n_tiles * m_tiles
+        splits = 1
+        if total_kb > 2 and base_ctas < 160:
+            target = (160 + base_ctas - 1) // base_ctas
+            max_splits = min(total_kb, 8)
+            for d in range(target, max_splits + 1):
+                if total_kb % d == 0:
+                    splits = d
+                    break
+            else:
+                for d in range(min(target - 1, max_splits), 0, -1):
+                    if total_kb % d == 0:
+                        splits = d
+                        break
+
+    partials = (
+        torch.empty((rows, splits, n), device=x.device, dtype=torch.float32)
+        if splits > 1
+        else torch.empty((1,), device=x.device, dtype=torch.float32)
+    )
+    _wmma_tiled_module(bm, group).run(x, weight, scales, partials, output, int(splits))
     return output

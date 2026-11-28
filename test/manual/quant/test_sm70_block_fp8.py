@@ -60,12 +60,15 @@ class TestSM70BlockFP8(CustomTestCase):
                 "weight_scale_inv", torch.nn.Parameter(scales, requires_grad=False)
             )
             prepare_fp8_dense(None, method, layer)
-            for rows in (1, 8, 129):
+            for rows in (1, 8, 37, 129, 385):
                 with self.subTest(n=n, k=k, rows=rows), torch.inference_mode():
                     x = torch.randn(rows, k, device="cuda", dtype=torch.float16) * 0.1
                     actual = apply_fp8_dense(None, method, layer, x)
                     torch.testing.assert_close(
-                        actual, F.linear(x, reference), rtol=0.005, atol=0.003
+                        actual,
+                        F.linear(x.float(), reference.float()).half(),
+                        rtol=0.005,
+                        atol=0.003,
                     )
                     graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graph):
@@ -73,7 +76,10 @@ class TestSM70BlockFP8(CustomTestCase):
                     x.normal_(std=0.1)
                     graph.replay()
                     torch.testing.assert_close(
-                        output, F.linear(x, reference), rtol=0.005, atol=0.003
+                        output,
+                        F.linear(x.float(), reference.float()).half(),
+                        rtol=0.005,
+                        atol=0.003,
                     )
 
     def test_tp8_unquantized_projection_shapes(self):
@@ -670,11 +676,11 @@ class TestSM70BlockFP8(CustomTestCase):
         ):
             initialize_moe_config()
             torch.manual_seed(91)
-            for h, inter, topk, clamp, scale, row_list in (
-                (1536, 768, 16, 10.0, 3.998, (3, 7, 8)),
-                (2560, 640, 10, None, None, (7,)),
+            for h, inter, topk, clamp, scale, e, row_list in (
+                (1536, 768, 16, 10.0, 3.998, 8, (3, 7, 8)),
+                (2560, 640, 10, None, None, 8, (7,)),
+                (1536, 768, 16, 10.0, 3.998, 64, (37,)),
             ):
-                e = 8
                 layer = torch.nn.Module()
                 layer.params_dtype = torch.float16
                 reference = {}

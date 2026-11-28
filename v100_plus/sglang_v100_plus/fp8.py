@@ -232,7 +232,17 @@ def apply_fp8_dense(original, method, layer, x, bias=None):
                 raise ValueError("SM70 FP8 bias must match the logical FP16 output")
             output.add_(bias)
         return output.reshape(*x.shape[:-1], n)
-    if a.shape[0] >= 128:
+    if 9 <= a.shape[0] <= 384:
+        from sglang.kernels.ops.gemm.sm70_fp8_gemv import sm70_fp8_wmma_tiled
+
+        output = torch.empty((a.shape[0], n), device=a.device, dtype=torch.float16)
+        sm70_fp8_wmma_tiled(a, layer.weight, layer.weight_scale_inv, output)
+        if bias is not None:
+            if bias.dtype != torch.float16 or bias.shape != (n,):
+                raise ValueError("SM70 FP8 bias must match the logical FP16 output")
+            output.add_(bias)
+        return output.reshape(*x.shape[:-1], n)
+    if a.shape[0] > 384:
         from sglang.kernels.ops.gemm.sm70_fp8_gemm import sm70_fp8_gemm
 
         # Only one projection is expanded transiently. Keeping this allocation
@@ -367,14 +377,24 @@ def fp8_route_block_size(original, hidden, ids, w1, w2, scales):
         and hidden.is_cuda
         and hidden.ndim == 2
         and hidden.shape[0] >= 128
-        and hidden.shape[1] == 2560
-        and ids.shape == (hidden.shape[0], 10)
         and ids.dtype == torch.int32
         and len(w1.shape) == len(w2.shape) == 3
         and w1.shape[0] == w2.shape[0] > 0
-        and tuple(w1.shape[1:]) == (160, 5120)
-        and tuple(w2.shape[1:]) == (40, 10240)
         and getattr(scales, "_sm70_fp8_scale", False)
+        and (
+            (
+                hidden.shape[1] == 2560
+                and ids.shape == (hidden.shape[0], 10)
+                and tuple(w1.shape[1:]) == (160, 5120)
+                and tuple(w2.shape[1:]) == (40, 10240)
+            )
+            or (
+                hidden.shape[1] == 1536
+                and ids.shape == (hidden.shape[0], 16)
+                and tuple(w1.shape[1:]) == (96, 6144)
+                and tuple(w2.shape[1:]) == (48, 6144)
+            )
+        )
     ):
         return 32
     return original(hidden, ids, w1, w2, scales)
@@ -391,7 +411,7 @@ def apply_fp8_moe(original, method, layer, dispatch_output):
     topk = dispatch_output.topk_output
     if (
         hidden.ndim == 2
-        and 1 <= hidden.shape[0] <= 8
+        and 1 <= hidden.shape[0] <= 256
         and hidden.dtype == torch.float16
         and TopKOutputChecker.format_is_standard(topk)
         and config.is_gated
@@ -443,19 +463,26 @@ def apply_fp8_moe(original, method, layer, dispatch_output):
                 )
             )
         inner = layer.w2_weight.shape[1] * 16
+        num_experts = layer.w13_weight.shape[0]
         num_routes = rows * topk.topk_ids.shape[1]
+        use_bitonic = rows <= 8 and 1 <= num_routes <= 256
+        use_counting = (
+            rows <= 256
+            and num_experts <= 512
+            and 1 <= num_routes <= 16 * num_experts
+        )
         if (
             hidden.shape[1] % 128 == 0
             and inner % 128 == 0
-            and 1 <= num_routes <= 256
+            and (use_bitonic or use_counting)
             and topk.topk_ids.dtype == torch.int32
             and topk.topk_weights.dtype == torch.float32
             and layer.w13_weight.dtype == torch.int32
             and layer.w2_weight.dtype == torch.int32
             and layer.w13_weight_scale_inv.dtype == torch.float16
             and layer.w2_weight_scale_inv.dtype == torch.float16
-            and layer.w13_weight.shape[0] == layer.w2_weight.shape[0]
-            and layer.w13_weight.shape[0] <= 0x007FFFFF
+            and num_experts == layer.w2_weight.shape[0]
+            and num_experts <= 0x007FFFFF
             and tuple(layer.w13_weight.shape[1:]) == (hidden.shape[1] // 16, 8 * inner)
             and tuple(layer.w2_weight.shape[1:]) == (inner // 16, 4 * hidden.shape[1])
             and hidden.is_contiguous()
@@ -479,6 +506,7 @@ def apply_fp8_moe(original, method, layer, dispatch_output):
                         if config.routed_scaling_factor is None
                         else config.routed_scaling_factor
                     ),
+                    reuse_buffers=(rows <= 8),
                 )
             )
 

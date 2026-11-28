@@ -610,7 +610,7 @@ class FlashIndexPool(nn.Module):
             and parallel.attn_cp_size == 1
             and parallel.attn_dp_size == 1
             and ragged_offsets is None
-            and rows >= 512
+            and rows >= 16
             and num_groups >= 512
         ):
             # Projections, pooled keys and logical cache slots are replicated.

@@ -18,6 +18,7 @@ static_assert(SGL_CUDA_ARCH == 700, "SM70 grouped FP8 MoE WMMA requires SM70");
 namespace fp8_moe_wmma {
 
 constexpr int MAX_ROUTES = 256;
+constexpr int MAX_COUNT_EXPERTS = 512;
 
 __device__ __forceinline__ half2 unpack_e4m3_lo(uint32_t packed) {
   uint32_t b = ((packed & 0x007f007fu) << 7) | ((packed & 0x00800080u) << 8);
@@ -172,6 +173,129 @@ __global__ void group_routes_and_zero(
   }
   if (tid == 0u) {
     num_groups[0] = s_gid[sort_n - 1u];
+  }
+}
+
+/// Group arbitrary num_routes across <= MAX_COUNT_EXPERTS local experts into <= 8-token
+/// expert groups using a single-CTA 256-thread shared-memory counting sort + warp scan,
+/// and cooperatively zero out_fp32[rows, hidden].
+__global__ void group_routes_counting_and_zero(
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    int32_t* __restrict__ num_groups,
+    int32_t* __restrict__ group_expert,
+    int32_t* __restrict__ group_count,
+    int32_t* __restrict__ group_token,
+    int32_t* __restrict__ group_route,
+    float* __restrict__ group_weight,
+    float* __restrict__ out_fp32,
+    uint32_t rows,
+    uint32_t topk,
+    uint32_t num_experts,
+    uint32_t hidden) {
+  const uint32_t tid = threadIdx.x;  // 0..255
+  const uint32_t warp_id = tid >> 5;
+  const uint32_t lane = tid & 31u;
+
+  // Cooperatively zero out_fp32[rows * hidden] using float4 stores.
+  const uint32_t total_f4 = (rows * hidden) >> 2;
+  float4* out4 = reinterpret_cast<float4*>(out_fp32);
+  const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  for (uint32_t i = tid; i < total_f4; i += 256u) {
+    out4[i] = zero4;
+  }
+
+  __shared__ int32_t s_count[MAX_COUNT_EXPERTS];
+  __shared__ int32_t s_goff[MAX_COUNT_EXPERTS];
+  __shared__ int32_t s_cursor[MAX_COUNT_EXPERTS];
+  __shared__ int32_t warp_totals[8];
+
+  s_count[tid] = 0;
+  s_count[tid + 256u] = 0;
+  __syncthreads();
+
+  const uint32_t num_routes = rows * topk;
+  for (uint32_t r = tid; r < num_routes; r += 256u) {
+    const int32_t e = topk_ids[r];
+    if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
+      atomicAdd(&s_count[e], 1);
+    }
+  }
+  __syncthreads();
+
+  // Exclusive prefix sum of ceil(s_count[e] / 8) across up to 512 experts (2 per thread).
+  const uint32_t i0 = tid * 2u;
+  const uint32_t i1 = i0 + 1u;
+  const int32_t g0 = (i0 < num_experts) ? ((s_count[i0] + 7) >> 3) : 0;
+  const int32_t g1 = (i1 < num_experts) ? ((s_count[i1] + 7) >> 3) : 0;
+  const int32_t pair_sum = g0 + g1;
+
+  int32_t v = pair_sum;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int32_t u = __shfl_up_sync(0xffffffffu, v, off);
+    if (lane >= static_cast<uint32_t>(off)) v += u;
+  }
+  if (lane == 31u) {
+    warp_totals[warp_id] = v;
+  }
+  __syncthreads();
+
+  if (warp_id == 0u) {
+    int32_t wt = (lane < 8u) ? warp_totals[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      const int32_t u = __shfl_up_sync(0xffffffffu, wt, off);
+      if (lane >= static_cast<uint32_t>(off)) wt += u;
+    }
+    if (lane < 8u) {
+      warp_totals[lane] = wt;
+    }
+  }
+  __syncthreads();
+
+  const int32_t warp_excl = (warp_id > 0u) ? warp_totals[warp_id - 1u] : 0;
+  const int32_t excl_i0 = warp_excl + (v - pair_sum);
+  const int32_t excl_i1 = excl_i0 + g0;
+  if (i0 < num_experts) {
+    s_goff[i0] = excl_i0;
+    s_cursor[i0] = 0;
+  }
+  if (i1 < num_experts) {
+    s_goff[i1] = excl_i1;
+    s_cursor[i1] = 0;
+  }
+  if (tid == 255u) {
+    num_groups[0] = warp_totals[7];
+  }
+  __syncthreads();
+
+  // Populate per-group expert ID and active token count.
+  for (uint32_t e = tid; e < num_experts; e += 256u) {
+    const int32_t cnt = s_count[e];
+    if (cnt > 0) {
+      const int32_t base_g = s_goff[e];
+      const int32_t ng = (cnt + 7) >> 3;
+      for (int32_t k = 0; k < ng; ++k) {
+        group_expert[base_g + k] = static_cast<int32_t>(e);
+        const int32_t rem = cnt - k * 8;
+        group_count[base_g + k] = rem > 8 ? 8 : rem;
+      }
+    }
+  }
+
+  // Scatter active routes into their expert's 8-token groups.
+  for (uint32_t r = tid; r < num_routes; r += 256u) {
+    const int32_t e = topk_ids[r];
+    if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
+      const int32_t pos = atomicAdd(&s_cursor[e], 1);
+      const int32_t g = s_goff[e] + (pos >> 3);
+      const int32_t slot = pos & 7;
+      const uint32_t idx = static_cast<uint32_t>(g) * 8u + static_cast<uint32_t>(slot);
+      group_token[idx] = static_cast<int32_t>(r / topk);
+      group_route[idx] = static_cast<int32_t>(r);
+      group_weight[idx] = topk_weights[r];
+    }
   }
 }
 
@@ -652,8 +776,9 @@ inline void sm70_fp8_moe_wmma_run(
   const uint32_t N13 = static_cast<uint32_t>(n13.unwrap());
   const uint32_t I = N13 / 2u;
   const uint32_t num_routes = R * TK;
-
-  CHECK_HOST(R >= 1 && R <= 8 && TK >= 1 && num_routes <= fp8_moe_wmma::MAX_ROUTES);
+  const bool use_bitonic = (R <= 8u && num_routes <= fp8_moe_wmma::MAX_ROUTES);
+  CHECK_HOST(R >= 1 && TK >= 1);
+  CHECK_HOST(use_bitonic || E <= fp8_moe_wmma::MAX_COUNT_EXPERTS);
   CHECK_HOST(E <= 0x007fffffu);
   CHECK_HOST(H % 128 == 0 && I % 128 == 0 && N13 == 2u * I);
   CHECK_HOST(h16.unwrap() * 16 == H && n13_4.unwrap() == N13 * 4u);
@@ -661,41 +786,63 @@ inline void sm70_fp8_moe_wmma_run(
   CHECK_HOST(h128.unwrap() * 128 == H && i128.unwrap() * 128 == I);
   CHECK_HOST(splits_13 >= 1 && splits_13 <= static_cast<int64_t>(H / 128));
 
+  const uint32_t max_groups =
+      use_bitonic ? num_routes : (num_routes <= E ? num_routes : (E + (num_routes - E) / 8u));
+  CHECK_HOST(meta_i32.size(0) >= static_cast<int64_t>(1u + 18u * max_groups));
+  CHECK_HOST(meta_f32.size(0) >= static_cast<int64_t>(8u * max_groups));
+
   const auto dev = device.unwrap();
   int32_t* meta = static_cast<int32_t*>(meta_i32.data_ptr());
   int32_t* num_groups = meta;
   int32_t* group_expert = meta + 1;
-  int32_t* group_count = group_expert + num_routes;
-  int32_t* group_token = group_count + num_routes;
-  int32_t* group_route = group_token + num_routes * 8u;
+  int32_t* group_count = group_expert + max_groups;
+  int32_t* group_token = group_count + max_groups;
+  int32_t* group_route = group_token + max_groups * 8u;
   float* group_weight = static_cast<float*>(meta_f32.data_ptr());
 
-  uint32_t sort_n = 1u;
-  while (sort_n < num_routes) sort_n <<= 1;
-  const uint32_t group_threads = sort_n < 128u ? 128u : sort_n;
-
   // 1. Group active local routes by expert ID (<= 8 tokens per group) and zero out_fp32.
-  LaunchKernel(dim3(1), group_threads, dev)(
-      fp8_moe_wmma::group_routes_and_zero,
-      static_cast<const int32_t*>(topk_ids.data_ptr()),
-      static_cast<const float*>(topk_weights.data_ptr()),
-      num_groups,
-      group_expert,
-      group_count,
-      group_token,
-      group_route,
-      group_weight,
-      static_cast<float*>(out_fp32.data_ptr()),
-      R,
-      TK,
-      E,
-      H,
-      sort_n);
+  if (use_bitonic) {
+    uint32_t sort_n = 1u;
+    while (sort_n < num_routes) sort_n <<= 1;
+    const uint32_t group_threads = sort_n < 128u ? 128u : sort_n;
+    LaunchKernel(dim3(1), group_threads, dev)(
+        fp8_moe_wmma::group_routes_and_zero,
+        static_cast<const int32_t*>(topk_ids.data_ptr()),
+        static_cast<const float*>(topk_weights.data_ptr()),
+        num_groups,
+        group_expert,
+        group_count,
+        group_token,
+        group_route,
+        group_weight,
+        static_cast<float*>(out_fp32.data_ptr()),
+        R,
+        TK,
+        E,
+        H,
+        sort_n);
+  } else {
+    LaunchKernel(dim3(1), 256, dev)(
+        fp8_moe_wmma::group_routes_counting_and_zero,
+        static_cast<const int32_t*>(topk_ids.data_ptr()),
+        static_cast<const float*>(topk_weights.data_ptr()),
+        num_groups,
+        group_expert,
+        group_count,
+        group_token,
+        group_route,
+        group_weight,
+        static_cast<float*>(out_fp32.data_ptr()),
+        R,
+        TK,
+        E,
+        H);
+  }
 
   // 2. Grouped W13 (gate+up) WMMA GEMM.
   const uint32_t s13_splits = static_cast<uint32_t>(splits_13);
   if (N13 % 256u == 0u) {
-    LaunchKernel(dim3(N13 / 256u, num_routes, s13_splits), 128, dev)(
+    LaunchKernel(dim3(N13 / 256u, max_groups, s13_splits), 128, dev)(
         fp8_moe_wmma::moe_w13_wmma<4>,
         static_cast<const half*>(x.data_ptr()),
         static_cast<const uint32_t*>(w13.data_ptr()),
@@ -711,7 +858,7 @@ inline void sm70_fp8_moe_wmma_run(
         H,
         num_routes);
   } else {
-    LaunchKernel(dim3(N13 / 128u, num_routes, s13_splits), 128, dev)(
+    LaunchKernel(dim3(N13 / 128u, max_groups, s13_splits), 128, dev)(
         fp8_moe_wmma::moe_w13_wmma<2>,
         static_cast<const half*>(x.data_ptr()),
         static_cast<const uint32_t*>(w13.data_ptr()),
@@ -743,7 +890,7 @@ inline void sm70_fp8_moe_wmma_run(
 
   // 4. Grouped W2 WMMA GEMM + fused router-weighted atomicAdd combine.
   if (H % 256u == 0u) {
-    LaunchKernel(dim3(H / 256u, num_routes), 128, dev)(
+    LaunchKernel(dim3(H / 256u, max_groups), 128, dev)(
         fp8_moe_wmma::moe_w2_wmma_combine<4>,
         static_cast<const half*>(act_buf.data_ptr()),
         static_cast<const uint32_t*>(w2.data_ptr()),
@@ -758,7 +905,7 @@ inline void sm70_fp8_moe_wmma_run(
         H,
         I);
   } else {
-    LaunchKernel(dim3(H / 128u, num_routes), 128, dev)(
+    LaunchKernel(dim3(H / 128u, max_groups), 128, dev)(
         fp8_moe_wmma::moe_w2_wmma_combine<2>,
         static_cast<const half*>(act_buf.data_ptr()),
         static_cast<const uint32_t*>(w2.data_ptr()),

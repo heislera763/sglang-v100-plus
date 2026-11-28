@@ -476,4 +476,304 @@ void sm70_fp8_wmma_run(
         splits);
   }
 }
+
+namespace fp8_wmma {
+
+/// Fused tiled Volta HMMA (m8n32k16, FP16 -> FP32) over packed SM70 Marlin E4M3 weights
+/// for arbitrary M (short/medium prefill appends). Reuses each decoded 16xBN weight tile
+/// across BM = 16 or 32 query rows with zero global FP16 weight unpack buffer.
+template <int BM, int Group, int Tiles, bool Aligned>
+__global__ void __launch_bounds__(128, BM == 16 ? 4 : 3) wmma_tiled_partial(
+    const half* __restrict__ x,
+    const uint32_t* __restrict__ w,
+    const half* __restrict__ scales,
+    float* __restrict__ partials,
+    half* __restrict__ output,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t pn,
+    uint32_t pk) {
+  using namespace nvcuda;
+  static_assert(BM == 16 || BM == 32);
+  static_assert(Group == 32 || Group == 128);
+  static_assert(Tiles == 2 || Tiles == 4);
+
+  constexpr int MT = BM / 8;
+  constexpr int BN = Tiles * 64;
+  constexpr int A_STRIDE = 128 + 8;
+  constexpr int B_STRIDE = BN + 8;
+  constexpr int WARP_TILES = Tiles / 2;
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp_id = tid >> 5;
+  const uint32_t ntile = blockIdx.x;
+  const uint32_t col_base = ntile * BN;
+  const uint32_t total_kb = pk >> 7;
+  const uint32_t splits = gridDim.y;
+  const uint32_t split_id = blockIdx.y;
+  const uint32_t row_base = blockIdx.z * static_cast<uint32_t>(BM);
+  const uint32_t kb_start = (split_id * total_kb) / splits;
+  const uint32_t kb_end = ((split_id + 1) * total_kb) / splits;
+  if (kb_start >= kb_end || row_base >= m) return;
+
+  __shared__ __align__(16) half a_smem[BM][A_STRIDE];
+  __shared__ __align__(16) half b_smem[2][16][B_STRIDE];
+
+  wmma::fragment<wmma::accumulator, 8, 32, 16, float> acc[MT][WARP_TILES];
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+    for (int wt = 0; wt < WARP_TILES; ++wt) {
+      wmma::fill_fragment(acc[mt][wt], 0.0f);
+    }
+  }
+
+  const uint32_t k0 = tid >> 4;
+  const uint32_t k1 = k0 + 8;
+  const uint32_t n_chunk = tid & 15;
+  const uint32_t chunk_off = n_chunk * 4;
+  const uint32_t a_row = tid >> 4;
+  const uint32_t a_col8 = (tid & 15u) * 8u;
+  const bool vec_a = ((k & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
+  const uint32_t w_k_stride = pn * 4;
+  const uint32_t w_ntile_off = ntile * (Tiles * 256);
+
+  int stage = 0;
+  for (uint32_t kb = kb_start; kb < kb_end; ++kb) {
+    const uint32_t first_k = kb * 128;
+    if (vec_a && first_k + 128u <= k) {
+#pragma unroll
+      for (int r0 = 0; r0 < BM; r0 += 8) {
+        const uint32_t r = static_cast<uint32_t>(r0) + a_row;
+        const uint32_t gr = row_base + r;
+        if (gr < m) {
+          *reinterpret_cast<uint4*>(&a_smem[r][a_col8]) =
+              *reinterpret_cast<const uint4*>(
+                  x + static_cast<uint64_t>(gr) * k + first_k + a_col8);
+        } else {
+          *reinterpret_cast<uint4*>(&a_smem[r][a_col8]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    } else {
+      const uint32_t gk = first_k + tid;
+#pragma unroll
+      for (int r = 0; r < BM; ++r) {
+        const uint32_t gr = row_base + static_cast<uint32_t>(r);
+        a_smem[r][tid] =
+            (gr < m && gk < k) ? x[static_cast<uint64_t>(gr) * k + gk] : __float2half(0.0f);
+      }
+    }
+
+#pragma unroll
+    for (int g = 0; g < 128; g += Group) {
+      const uint32_t scale_row = ((first_k + g) / Group) * pn + col_base + chunk_off;
+      half2 s01[Tiles], s23[Tiles];
+#pragma unroll
+      for (int sub = 0; sub < Tiles; ++sub) {
+        const half* sp = scales + scale_row + sub * 64;
+        s01[sub] = fp8_gemv::load_scale_pair<Aligned>(sp);
+        s23[sub] = fp8_gemv::load_scale_pair<Aligned>(sp + 2);
+      }
+
+      constexpr int STEPS = Group / 16;
+      {
+        const uint32_t kg = (first_k + g) >> 4;
+        const uint32_t* w_base = w + kg * w_k_stride + w_ntile_off;
+        if constexpr (Tiles == 4) {
+          const uint4 v0 = reinterpret_cast<const uint4*>(w_base)[tid];
+          const uint4 v1 = reinterpret_cast<const uint4*>(w_base)[tid + 128];
+          store_half4(&b_smem[stage][k0][0 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v0.x), s01[0]), __hmul2(unpack_e4m3_hi(v0.x), s23[0]));
+          store_half4(&b_smem[stage][k0][1 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v0.y), s01[1]), __hmul2(unpack_e4m3_hi(v0.y), s23[1]));
+          store_half4(&b_smem[stage][k0][2 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v0.z), s01[2]), __hmul2(unpack_e4m3_hi(v0.z), s23[2]));
+          store_half4(&b_smem[stage][k0][3 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v0.w), s01[3]), __hmul2(unpack_e4m3_hi(v0.w), s23[3]));
+          store_half4(&b_smem[stage][k1][0 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v1.x), s01[0]), __hmul2(unpack_e4m3_hi(v1.x), s23[0]));
+          store_half4(&b_smem[stage][k1][1 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v1.y), s01[1]), __hmul2(unpack_e4m3_hi(v1.y), s23[1]));
+          store_half4(&b_smem[stage][k1][2 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v1.z), s01[2]), __hmul2(unpack_e4m3_hi(v1.z), s23[2]));
+          store_half4(&b_smem[stage][k1][3 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v1.w), s01[3]), __hmul2(unpack_e4m3_hi(v1.w), s23[3]));
+        } else {
+          const uint2 v0 = reinterpret_cast<const uint2*>(w_base)[tid];
+          const uint2 v1 = reinterpret_cast<const uint2*>(w_base)[tid + 128];
+          store_half4(&b_smem[stage][k0][0 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v0.x), s01[0]), __hmul2(unpack_e4m3_hi(v0.x), s23[0]));
+          store_half4(&b_smem[stage][k0][1 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v0.y), s01[1]), __hmul2(unpack_e4m3_hi(v0.y), s23[1]));
+          store_half4(&b_smem[stage][k1][0 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v1.x), s01[0]), __hmul2(unpack_e4m3_hi(v1.x), s23[0]));
+          store_half4(&b_smem[stage][k1][1 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(v1.y), s01[1]), __hmul2(unpack_e4m3_hi(v1.y), s23[1]));
+        }
+      }
+      __syncthreads();
+
+#pragma unroll
+      for (int s = 0; s < STEPS; ++s) {
+        const int cur = stage;
+        const int nxt = stage ^ 1;
+        uint4 nv0, nv1;
+        uint2 mv0, mv1;
+        if (s + 1 < STEPS) {
+          const uint32_t kg_next = ((first_k + g) >> 4) + s + 1;
+          const uint32_t* w_next = w + kg_next * w_k_stride + w_ntile_off;
+          if constexpr (Tiles == 4) {
+            nv0 = reinterpret_cast<const uint4*>(w_next)[tid];
+            nv1 = reinterpret_cast<const uint4*>(w_next)[tid + 128];
+          } else {
+            mv0 = reinterpret_cast<const uint2*>(w_next)[tid];
+            mv1 = reinterpret_cast<const uint2*>(w_next)[tid + 128];
+          }
+        }
+
+        wmma::fragment<wmma::matrix_b, 8, 32, 16, half, wmma::row_major> frag_b[WARP_TILES];
+#pragma unroll
+        for (int wt = 0; wt < WARP_TILES; ++wt) {
+          const uint32_t warp_col = (warp_id * WARP_TILES + wt) * 32;
+          wmma::load_matrix_sync(frag_b[wt], &b_smem[cur][0][warp_col], B_STRIDE);
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+          wmma::fragment<wmma::matrix_a, 8, 32, 16, half, wmma::row_major> frag_a;
+          wmma::load_matrix_sync(frag_a, &a_smem[mt * 8][g + s * 16], A_STRIDE);
+#pragma unroll
+          for (int wt = 0; wt < WARP_TILES; ++wt) {
+            wmma::mma_sync(acc[mt][wt], frag_a, frag_b[wt], acc[mt][wt]);
+          }
+        }
+
+        if (s + 1 < STEPS) {
+          if constexpr (Tiles == 4) {
+            store_half4(&b_smem[nxt][k0][0 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(nv0.x), s01[0]), __hmul2(unpack_e4m3_hi(nv0.x), s23[0]));
+            store_half4(&b_smem[nxt][k0][1 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(nv0.y), s01[1]), __hmul2(unpack_e4m3_hi(nv0.y), s23[1]));
+            store_half4(&b_smem[nxt][k0][2 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(nv0.z), s01[2]), __hmul2(unpack_e4m3_hi(nv0.z), s23[2]));
+            store_half4(&b_smem[nxt][k0][3 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(nv0.w), s01[3]), __hmul2(unpack_e4m3_hi(nv0.w), s23[3]));
+            store_half4(&b_smem[nxt][k1][0 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(nv1.x), s01[0]), __hmul2(unpack_e4m3_hi(nv1.x), s23[0]));
+            store_half4(&b_smem[nxt][k1][1 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(nv1.y), s01[1]), __hmul2(unpack_e4m3_hi(nv1.y), s23[1]));
+            store_half4(&b_smem[nxt][k1][2 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(nv1.z), s01[2]), __hmul2(unpack_e4m3_hi(nv1.z), s23[2]));
+            store_half4(&b_smem[nxt][k1][3 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(nv1.w), s01[3]), __hmul2(unpack_e4m3_hi(nv1.w), s23[3]));
+          } else {
+            store_half4(&b_smem[nxt][k0][0 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(mv0.x), s01[0]), __hmul2(unpack_e4m3_hi(mv0.x), s23[0]));
+            store_half4(&b_smem[nxt][k0][1 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(mv0.y), s01[1]), __hmul2(unpack_e4m3_hi(mv0.y), s23[1]));
+            store_half4(&b_smem[nxt][k1][0 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(mv1.x), s01[0]), __hmul2(unpack_e4m3_hi(mv1.x), s23[0]));
+            store_half4(&b_smem[nxt][k1][1 * 64 + chunk_off], __hmul2(unpack_e4m3_lo(mv1.y), s01[1]), __hmul2(unpack_e4m3_hi(mv1.y), s23[1]));
+          }
+          __syncthreads();
+          stage = nxt;
+        } else {
+          __syncthreads();
+          stage = nxt;
+        }
+      }
+    }
+  }
+
+  // Stage 8 rows at a time in b_smem: 8 * BN floats <= 2 * 16 * (BN + 8) halfs.
+  float* c_smem = reinterpret_cast<float*>(&b_smem[0][0][0]);
+#pragma unroll
+  for (int mt = 0; mt < MT; ++mt) {
+    const uint32_t r0 = row_base + static_cast<uint32_t>(mt * 8);
+    if (r0 >= m) break;
+#pragma unroll
+    for (int wt = 0; wt < WARP_TILES; ++wt) {
+      const uint32_t warp_col = (warp_id * WARP_TILES + wt) * 32;
+      wmma::store_matrix_sync(c_smem + warp_col, acc[mt][wt], BN, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    const uint32_t r_end = (r0 + 8u < m) ? 8u : (m - r0);
+    if (splits == 1) {
+      for (uint32_t r = 0; r < r_end; ++r) {
+        const uint64_t out_row = static_cast<uint64_t>(r0 + r) * n;
+        for (uint32_t c = tid; c < BN; c += 128) {
+          const uint32_t col = col_base + c;
+          if (col < n) output[out_row + col] = __float2half(c_smem[r * BN + c]);
+        }
+      }
+    } else {
+      for (uint32_t r = 0; r < r_end; ++r) {
+        const uint64_t p_row = (static_cast<uint64_t>(r0 + r) * splits + split_id) * n;
+        for (uint32_t c = tid; c < BN; c += 128) {
+          const uint32_t col = col_base + c;
+          if (col < n) partials[p_row + col] = c_smem[r * BN + c];
+        }
+      }
+    }
+    if (mt + 1 < MT) __syncthreads();
+  }
+}
+
+}  // namespace fp8_wmma
+
+/// Launch fused tiled Volta HMMA (m8n32k16) packed FP8 GEMM for arbitrary M.
+template <int BM, int Group>
+void sm70_fp8_wmma_tiled_run(
+    tvm::ffi::TensorView x,
+    tvm::ffi::TensorView w,
+    tvm::ffi::TensorView scales,
+    tvm::ffi::TensorView partials,
+    tvm::ffi::TensorView output,
+    int64_t splits_in) {
+  using namespace host;
+  SymbolicSize m{"m"}, k{"k"}, n{"n"}, pn{"pn"}, pk16{"pk16"}, groups{"groups"}, packed_n{"packed_n"};
+  SymbolicDevice device;
+  TensorMatcher({m, k}).with_dtype<fp16_t>().with_device<kDLCUDA>(device).verify(x);
+  TensorMatcher({groups, pn}).with_dtype<fp16_t>().with_device<kDLCUDA>(device).verify(scales);
+  TensorMatcher({pk16, packed_n}).with_dtype<int32_t>().with_device<kDLCUDA>(device).verify(w);
+  TensorMatcher({m, n}).with_dtype<fp16_t>().with_device<kDLCUDA>(device).verify(output);
+  const auto pk = pk16.unwrap() * 16;
+  const uint32_t total_kb = static_cast<uint32_t>(pk / 128);
+  const uint32_t m_u32 = static_cast<uint32_t>(m.unwrap());
+  const uint32_t n_u32 = static_cast<uint32_t>(n.unwrap());
+  const uint32_t splits = static_cast<uint32_t>(splits_in);
+  CHECK_HOST(m_u32 > 0 && splits >= 1u && splits <= total_kb);
+  CHECK_HOST(pk > 0 && pk % 128 == 0 && groups.unwrap() * Group == pk && pn.unwrap() % 128 == 0);
+  CHECK_HOST(packed_n.unwrap() == pn.unwrap() * 4);
+  CHECK_HOST(0 < k.unwrap() && k.unwrap() <= pk && 0 < n.unwrap() && n.unwrap() <= pn.unwrap());
+  CHECK_HOST(static_cast<uint64_t>(pk) * pn.unwrap() <= std::numeric_limits<uint32_t>::max());
+  if (splits > 1u) {
+    TensorMatcher({m, splits_in, n}).with_dtype<fp32_t>().with_device<kDLCUDA>(device).verify(partials);
+  }
+
+  const bool use_tiles4 = (pn.unwrap() % 256 == 0);
+  const uint32_t n_tiles = static_cast<uint32_t>(pn.unwrap() / (use_tiles4 ? 256 : 128));
+  const uint32_t m_tiles = (m_u32 + static_cast<uint32_t>(BM) - 1u) / static_cast<uint32_t>(BM);
+  const bool aligned = reinterpret_cast<uintptr_t>(scales.data_ptr()) % 4 == 0;
+  const auto dev = device.unwrap();
+
+  if (use_tiles4) {
+    const auto kernel = aligned ? fp8_wmma::wmma_tiled_partial<BM, Group, 4, true>
+                                : fp8_wmma::wmma_tiled_partial<BM, Group, 4, false>;
+    LaunchKernel(dim3(n_tiles, splits, m_tiles), 128, dev)(
+        kernel,
+        static_cast<const half*>(x.data_ptr()),
+        static_cast<const uint32_t*>(w.data_ptr()),
+        static_cast<const half*>(scales.data_ptr()),
+        static_cast<float*>(partials.data_ptr()),
+        static_cast<half*>(output.data_ptr()),
+        m_u32,
+        n_u32,
+        static_cast<uint32_t>(k.unwrap()),
+        static_cast<uint32_t>(pn.unwrap()),
+        static_cast<uint32_t>(pk));
+  } else {
+    const auto kernel = aligned ? fp8_wmma::wmma_tiled_partial<BM, Group, 2, true>
+                                : fp8_wmma::wmma_tiled_partial<BM, Group, 2, false>;
+    LaunchKernel(dim3(n_tiles, splits, m_tiles), 128, dev)(
+        kernel,
+        static_cast<const half*>(x.data_ptr()),
+        static_cast<const uint32_t*>(w.data_ptr()),
+        static_cast<const half*>(scales.data_ptr()),
+        static_cast<float*>(partials.data_ptr()),
+        static_cast<half*>(output.data_ptr()),
+        m_u32,
+        n_u32,
+        static_cast<uint32_t>(k.unwrap()),
+        static_cast<uint32_t>(pn.unwrap()),
+        static_cast<uint32_t>(pk));
+  }
+  if (splits > 1u) {
+    const uint32_t grid_x = (n_u32 + 511u) / 512u;
+    LaunchKernel(dim3(grid_x, m_u32), 128, dev)(
+        fp8_wmma::wmma_reduce,
+        static_cast<const float*>(partials.data_ptr()),
+        static_cast<half*>(output.data_ptr()),
+        n_u32,
+        splits);
+  }
+}
 }  // namespace sglang

@@ -82,11 +82,15 @@ def fused_shared_paged_scores_sm70(
     cache_u8 = cache.view(torch.uint8)
     if rows_per_block is None:
         # Small widths (e.g. 8K ctx = 2048 pooled keys -> 32 key tiles) need more CTAs
-        # across row groups to saturate all 80 Volta SMs; large widths maximize key reuse.
+        # across row groups to saturate all 80 Volta SMs; large widths maximize key reuse
+        # of the register-cached E4M3 key fragments up to 64 query rows per CTA.
         if rows <= 8:
             rows_per_block = 2 if width <= 4096 else rows
         else:
-            rows_per_block = 8 if width > 8192 else 4
+            k_tiles = (width + 63) // 64
+            min_row_blocks = max(1, (320 + k_tiles - 1) // k_tiles)
+            max_rpb = max(4, (rows + min_row_blocks - 1) // min_row_blocks)
+            rows_per_block = min(64, max(4, (max_rpb // 4) * 4))
     _module().run(
         q_c.view(torch.uint8) if q_c.dtype == torch.float8_e4m3fn else q_c,
         cache_u8,

@@ -13,7 +13,8 @@ register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-l
     reason="Volta Tensor Core accumulation order",
 )
 @pytest.mark.parametrize("heads", [4, 8])
-def test_selected_key_order_and_sinks(heads):
+@pytest.mark.parametrize("rows", [8, 64, 129])
+def test_selected_key_order_and_sinks(heads, rows):
     from sglang.kernels.ops.attention.dsa.sm70_sparse_mla import (
         _prefill,
         sparse_mla_sm70,
@@ -21,7 +22,7 @@ def test_selected_key_order_and_sinks(heads):
 
     device = "cuda"
     rng = torch.Generator(device=device).manual_seed(531)
-    rows, width, dim = 129, 2048, 576
+    width, dim = 2048, 576
     kv = torch.randn(4223, dim, device=device, generator=rng, dtype=torch.float16)
     q = torch.randn(rows, heads, dim, device=device, generator=rng, dtype=torch.float16)
     sink = torch.randn(heads, device=device, generator=rng)

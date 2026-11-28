@@ -39,15 +39,18 @@ def fp8_moe_wmma(
     rows, hidden = x.shape
     topk = ids.shape[1]
     inner = w2.shape[1] * 16
+    num_experts = w13.shape[0]
     num_routes = rows * topk
+    use_bitonic = rows <= 8 and num_routes <= 256
     if (
         x.ndim != 2
-        or not 1 <= rows <= 8
+        or rows < 1
         or hidden % 128
         or inner % 128
         or ids.ndim != 2
         or ids.shape != (rows, topk)
-        or not 1 <= num_routes <= 256
+        or num_routes < 1
+        or (not use_bitonic and num_experts > 512)
         or ids.dtype != torch.int32
         or weights.shape != ids.shape
         or weights.dtype != torch.float32
@@ -58,9 +61,9 @@ def fp8_moe_wmma(
         or s2.dtype != torch.float16
         or tuple(w13.shape[1:]) != (hidden // 16, 8 * inner)
         or tuple(w2.shape[1:]) != (inner // 16, 4 * hidden)
-        or w2.shape[0] != w13.shape[0]
-        or s13.shape != (w13.shape[0], hidden // 128, 2 * inner)
-        or s2.shape != (w13.shape[0], inner // 128, hidden)
+        or w2.shape[0] != num_experts
+        or s13.shape != (num_experts, hidden // 128, 2 * inner)
+        or s2.shape != (num_experts, inner // 128, hidden)
     ):
         raise ValueError("Unsupported SM70 grouped FP8 MoE WMMA layout")
     if x.device.type != "cuda" or torch.cuda.get_device_capability(x.device) != (7, 0):
@@ -69,19 +72,27 @@ def fp8_moe_wmma(
     if any(t.device != x.device or not t.is_contiguous() for t in tensors):
         raise ValueError("SM70 grouped FP8 MoE WMMA requires contiguous colocated tensors")
 
+    max_groups = (
+        num_routes
+        if use_bitonic or num_routes <= num_experts
+        else num_experts + (num_routes - num_experts) // 8
+    )
+
     if splits_13 is None:
         # Pick an exact divisor of total_kb (<= 4) to target >= 3 waves (240 CTAs)
         # across 80 Volta SMs based on expected active local experts.
-        num_experts = w13.shape[0]
         total_kb = hidden // 128
         n13 = 2 * inner
         n13_tiles = n13 // (256 if n13 % 256 == 0 else 128)
-        if num_experts <= 64:
-            est_groups = max(1, min(num_routes // 4, 8))
-        elif num_experts <= 128:
-            est_groups = max(1, min(num_routes // 3, 24))
+        if use_bitonic:
+            if num_experts <= 64:
+                est_groups = max(1, min(num_routes // 4, 8))
+            elif num_experts <= 128:
+                est_groups = max(1, min(num_routes // 3, 24))
+            else:
+                est_groups = max(1, min(num_routes // 2, 48))
         else:
-            est_groups = max(1, min(num_routes // 2, 48))
+            est_groups = max(1, min(num_routes // 2, max_groups))
         est_ctas = est_groups * n13_tiles
         target = min(4, max(1, (240 + est_ctas - 1) // est_ctas))
         splits_13 = 1
@@ -96,11 +107,11 @@ def fp8_moe_wmma(
                     break
 
     def allocate():
-        meta_i32 = torch.empty((1 + 18 * num_routes,), device=x.device, dtype=torch.int32)
-        meta_f32 = torch.empty((8 * num_routes,), device=x.device, dtype=torch.float32)
+        meta_i32 = torch.empty((1 + 18 * max_groups,), device=x.device, dtype=torch.int32)
+        meta_f32 = torch.empty((8 * max_groups,), device=x.device, dtype=torch.float32)
         gate_up = torch.empty((num_routes, 2 * inner), device=x.device, dtype=torch.float16)
         partials = torch.empty(
-            (splits_13 if splits_13 > 1 else 1, num_routes, 2 * inner),
+            (splits_13, num_routes, 2 * inner) if splits_13 > 1 else (1,),
             device=x.device,
             dtype=torch.float32,
         )
